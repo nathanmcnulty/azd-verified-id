@@ -72,16 +72,31 @@ function Get-VerifiedIdSetupStatus {
         } catch { Add-Gate 'did-document' 'Pending' 'The expected HTTPS DID document is unavailable or malformed; check domain binding and public publication.' }
         try {
             $doc = Invoke-VidStatusGet -Uri "https://$Hostname/.well-known/did-configuration.json" -PublicHostname $Hostname
+            $contexts = @($doc.'@context')
+            # Entra generates the legacy context documented by its admin API.
+            $supportedContext = $contexts -ccontains 'https://identity.foundation/.well-known/did-configuration/v1' -or
+                $contexts -ccontains 'https://identity.foundation/.well-known/contexts/did-configuration-v0.0.jsonld'
+            # Accept only the selected HTTPS origin, with its optional root slash.
+            $origins = @("https://$Hostname", "https://$Hostname/")
             $matching = $false
             foreach ($credential in @($doc.linked_dids)) {
                 if ($credential -isnot [string]) { continue }
                 try {
                     $claims = ConvertFrom-VidStatusJwt $credential
                     $subject = $claims.vc.credentialSubject
-                    if ($claims.iss -eq $did -and $claims.sub -eq $did -and 'DomainLinkageCredential' -in @($claims.vc.type) -and $subject.id -eq $did -and $subject.origin -eq "https://$Hostname" -and $claims.exp -is [ValueType] -and [long]$claims.exp -gt $now.ToUnixTimeSeconds() -and $claims.nbf -is [ValueType] -and [long]$claims.nbf -le $now.ToUnixTimeSeconds()) { $matching = $true }
+                    if ($claims.iss -is [string] -and $claims.iss -ceq $did -and
+                        $claims.sub -is [string] -and $claims.sub -ceq $did -and
+                        $subject.id -is [string] -and $subject.id -ceq $did -and
+                        $subject.origin -is [string] -and $subject.origin -in $origins -and
+                        'DomainLinkageCredential' -cin @($claims.vc.type) -and
+                        $claims.exp -is [ValueType] -and [long]$claims.exp -gt $now.ToUnixTimeSeconds() -and
+                        $claims.nbf -is [ValueType] -and [long]$claims.nbf -le $now.ToUnixTimeSeconds()) {
+                        $matching = $true
+                        break
+                    }
                 } catch { }
             }
-            if (@($doc.'@context') -contains 'https://identity.foundation/.well-known/did-configuration/v1' -and $matching) { Add-Gate 'domain-link-document' 'Observed' 'Matching unexpired unsigned decoded Domain Linkage claims observed; only fresh service verification below establishes service readiness.' }
+            if ($supportedContext -and $matching) { Add-Gate 'domain-link-document' 'Observed' 'Matching current Domain Linkage JWT claims observed without signature verification; only fresh service verification below establishes service readiness.' }
             else { Add-Gate 'domain-link-document' 'Pending' 'Publish a current matching Domain Linkage credential; unsupported proof formats require independent verification.' }
         } catch { Add-Gate 'domain-link-document' 'Pending' 'The public domain-link document is unavailable or malformed; publish it through the separately authorized workflow.' }
     } else {
