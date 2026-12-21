@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report suspected vulnerabilities privately through GitHub's **Report a vulnerability** flow on this repository's Security tab. Do not open a public issue or include credentials, tokens, tenant identifiers, callback URLs, connection strings, deployment output, or private signing material in a report. If private reporting is unavailable, contact the repository owner privately before disclosing details.
+Contact the repository owner to arrange a private reporting channel. If using an issue to request contact, share no vulnerability details. Do not include credentials, tokens, tenant identifiers, callback URLs, connection strings, deployment output, or private signing material in a report.
 
 ## Supported versions
 
