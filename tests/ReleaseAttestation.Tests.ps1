@@ -116,8 +116,11 @@ gh() {
         cat "$FIXTURE_ROOT/tag.json"
     elif [[ "$1 $2" == 'attestation verify' ]]; then
         expected=(attestation verify "$ARCHIVE" --bundle "$ATTESTATION_BUNDLE"
-          --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-attestation.yml"
-          --source-ref "$GITHUB_REF" --source-digest "$VERIFIED_COMMIT" --deny-self-hosted-runners)
+          --hostname github.com --repo "$GITHUB_REPOSITORY"
+          --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-attestation.yml"
+          --signer-digest "$VERIFIED_COMMIT" --source-ref "$GITHUB_REF"
+          --source-digest "$VERIFIED_COMMIT" --predicate-type https://slsa.dev/provenance/v1
+          --cert-oidc-issuer https://token.actions.githubusercontent.com --deny-self-hosted-runners)
         if [[ "$*" != "${expected[*]}" || "$FIXTURE_CASE" == invalid-provenance ]]; then
             echo 'Fixture attestation verification refused.' >&2
             return 1

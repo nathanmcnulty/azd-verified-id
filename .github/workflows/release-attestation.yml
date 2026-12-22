@@ -118,8 +118,11 @@ jobs:
             exit 1
           fi
           gh attestation verify "${ARCHIVE}" --bundle "${ATTESTATION_BUNDLE}" \
-            --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-attestation.yml" \
-            --source-ref "${GITHUB_REF}" --source-digest "${VERIFIED_COMMIT}" --deny-self-hosted-runners
+            --hostname github.com --repo "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-attestation.yml" \
+            --signer-digest "${VERIFIED_COMMIT}" --source-ref "${GITHUB_REF}" \
+            --source-digest "${VERIFIED_COMMIT}" --predicate-type https://slsa.dev/provenance/v1 \
+            --cert-oidc-issuer https://token.actions.githubusercontent.com --deny-self-hosted-runners
 
       - name: Upload verified source release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
