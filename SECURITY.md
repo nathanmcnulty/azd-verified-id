@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Contact the repository owner to arrange a private reporting channel. If using an issue to request contact, share no vulnerability details. Do not include credentials, tokens, tenant identifiers, callback URLs, connection strings, deployment output, or private signing material in a report.
+Use [GitHub's private vulnerability reporting form](https://github.com/nathanmcnulty/azd-verified-id/security/advisories/new). If the form is unavailable, ask the repository owner to arrange a private channel. If you use a GitHub issue to ask how to make contact, share no vulnerability details. Do not include credentials, tokens, tenant identifiers, callback URLs, connection strings, deployment output, or private signing material in a report.
 
 ## Supported versions
 
