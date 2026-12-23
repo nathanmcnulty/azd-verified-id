@@ -17,7 +17,7 @@ The sole maintainer aims to acknowledge a private report within 7 calendar days 
 
 ## Safe disclosure
 
-Keep vulnerability details private until impact has been assessed and a fix, mitigation, or coordinated disclosure decision is available. Never publish credentials, tenant-specific values, bearer tokens, authorization codes, deployment tokens, or private signing material before coordinated disclosure.
+Keep vulnerability details private until impact has been assessed and a fix, mitigation, or coordinated disclosure decision is available. Always redact credentials, tenant-specific values, bearer tokens, authorization codes, deployment tokens, and private signing material from any public disclosure, including after coordinated disclosure.
 
 ## Deployment boundaries
 
