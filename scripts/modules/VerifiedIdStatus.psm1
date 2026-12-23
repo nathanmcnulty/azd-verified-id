@@ -7,7 +7,21 @@ function ConvertFrom-VidStatusJwt {
     if ($parts.Count -ne 3 -or $parts[1].Length -gt 65536) { throw 'Invalid compact token.' }
     $part = $parts[1].Replace('-', '+').Replace('_', '/')
     $part = $part.PadRight($part.Length + ((4 - $part.Length % 4) % 4), '=')
-    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($part)) | ConvertFrom-Json -AsHashtable
+    $json = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($part))
+    $options = [System.Text.Json.JsonDocumentOptions]::new()
+    $options.AllowDuplicateProperties = $false
+    $document = [System.Text.Json.JsonDocument]::Parse($json, $options)
+    try {
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Invalid token payload.' }
+        $json | ConvertFrom-Json -AsHashtable -NoEnumerate
+    } finally { $document.Dispose() }
+}
+
+function Test-VidStatusTokenTime {
+    param($Expires, $NotBefore, [long]$Now)
+    return ($Expires -is [long] -or $Expires -is [int]) -and
+        ($NotBefore -is [long] -or $NotBefore -is [int]) -and
+        $Expires -gt $Now -and $NotBefore -le $Now
 }
 
 function Test-VidStatusHost {
@@ -42,6 +56,7 @@ function Get-VerifiedIdSetupStatus {
         [string]$AuthorityId, [string]$ContractId, [Security.SecureString]$AdminAccessToken
     )
     $now = [DateTimeOffset]::UtcNow
+    $nowSeconds = $now.ToUnixTimeSeconds()
     $gates = [Collections.Generic.List[object]]::new()
     function Add-Gate([string]$Name, [string]$State, [string]$Action) {
         $gates.Add([ordered]@{ name = $Name; state = $State; nextStep = $Action })
@@ -67,21 +82,44 @@ function Get-VerifiedIdSetupStatus {
         } catch { Add-Gate 'dns' 'Pending' 'DNS lookup failed; check propagation and local resolver access before retrying.' }
         try {
             $doc = Invoke-VidStatusGet -Uri "https://$Hostname/.well-known/did.json" -PublicHostname $Hostname
-            if ($doc.id -eq $did -and @($doc.verificationMethod).Count -gt 0) { Add-Gate 'did-document' 'Observed' 'Matching public DID document observed over HTTPS; signing keys and cryptographic validity are not verified by this status command.' }
+            if ($doc.id -is [string] -and [string]::Equals($doc.id, $did, [StringComparison]::Ordinal) -and @($doc.verificationMethod).Count -gt 0) { Add-Gate 'did-document' 'Observed' 'Matching public DID document observed over HTTPS; signing keys and cryptographic validity are not verified by this status command.' }
             else { Add-Gate 'did-document' 'Pending' 'Publish the matching DID document using the separately authorized setup workflow.' }
         } catch { Add-Gate 'did-document' 'Pending' 'The expected HTTPS DID document is unavailable or malformed; check domain binding and public publication.' }
         try {
             $doc = Invoke-VidStatusGet -Uri "https://$Hostname/.well-known/did-configuration.json" -PublicHostname $Hostname
+            $contexts = @($doc.'@context')
+            # Entra generates the legacy context documented by its admin API.
+            $supportedContext = $contexts.Where({
+                $_ -is [string] -and (
+                    [string]::Equals($_, 'https://identity.foundation/.well-known/did-configuration/v1', [StringComparison]::Ordinal) -or
+                    [string]::Equals($_, 'https://identity.foundation/.well-known/contexts/did-configuration-v0.0.jsonld', [StringComparison]::Ordinal))
+            }, 'First').Count -gt 0
+            # Accept only the selected HTTPS origin, with its optional root slash.
+            $origin = "https://$Hostname"
             $matching = $false
             foreach ($credential in @($doc.linked_dids)) {
                 if ($credential -isnot [string]) { continue }
                 try {
                     $claims = ConvertFrom-VidStatusJwt $credential
+                    if ($claims.vc -isnot [System.Collections.IDictionary]) { continue }
                     $subject = $claims.vc.credentialSubject
-                    if ($claims.iss -eq $did -and $claims.sub -eq $did -and 'DomainLinkageCredential' -in @($claims.vc.type) -and $subject.id -eq $did -and $subject.origin -eq "https://$Hostname" -and $claims.exp -is [ValueType] -and [long]$claims.exp -gt $now.ToUnixTimeSeconds() -and $claims.nbf -is [ValueType] -and [long]$claims.nbf -le $now.ToUnixTimeSeconds()) { $matching = $true }
+                    if ($subject -isnot [System.Collections.IDictionary]) { continue }
+                    if ($claims.iss -is [string] -and [string]::Equals($claims.iss, $did, [StringComparison]::Ordinal) -and
+                        $claims.sub -is [string] -and [string]::Equals($claims.sub, $did, [StringComparison]::Ordinal) -and
+                        $subject.id -is [string] -and [string]::Equals($subject.id, $did, [StringComparison]::Ordinal) -and
+                        $subject.origin -is [string] -and (
+                            [string]::Equals($subject.origin, $origin, [StringComparison]::OrdinalIgnoreCase) -or
+                            [string]::Equals($subject.origin, "$origin/", [StringComparison]::OrdinalIgnoreCase)) -and
+                        @($claims.vc.type).Where({
+                            $_ -is [string] -and [string]::Equals($_, 'DomainLinkageCredential', [StringComparison]::Ordinal)
+                        }, 'First').Count -gt 0 -and
+                        (Test-VidStatusTokenTime $claims.exp $claims.nbf $nowSeconds)) {
+                        $matching = $true
+                        break
+                    }
                 } catch { }
             }
-            if (@($doc.'@context') -contains 'https://identity.foundation/.well-known/did-configuration/v1' -and $matching) { Add-Gate 'domain-link-document' 'Observed' 'Matching unexpired unsigned decoded Domain Linkage claims observed; only fresh service verification below establishes service readiness.' }
+            if ($supportedContext -and $matching) { Add-Gate 'domain-link-document' 'Observed' 'Matching current Domain Linkage JWT claims observed without signature verification; only fresh service verification below establishes service readiness.' }
             else { Add-Gate 'domain-link-document' 'Pending' 'Publish a current matching Domain Linkage credential; unsupported proof formats require independent verification.' }
         } catch { Add-Gate 'domain-link-document' 'Pending' 'The public domain-link document is unavailable or malformed; publish it through the separately authorized workflow.' }
     } else {
@@ -93,7 +131,7 @@ function Get-VerifiedIdSetupStatus {
         try {
             $plain = [Net.NetworkCredential]::new('', $AdminAccessToken).Password
             $claims = ConvertFrom-VidStatusJwt $plain
-            $tokenValid = $claims.tid -eq $TenantId -and $claims.oid -eq $OperatorObjectId -and $claims.aud -eq '6a8b4b39-c021-437c-b060-5a14a3fd65f3' -and 'full_access' -cin @($claims.scp -split ' ') -and $claims.exp -is [ValueType] -and [long]$claims.exp -gt $now.ToUnixTimeSeconds() -and $claims.nbf -is [ValueType] -and [long]$claims.nbf -le $now.ToUnixTimeSeconds() -and $claims.iss -in @("https://sts.windows.net/$TenantId/", "https://login.microsoftonline.com/$TenantId/v2.0")
+            $tokenValid = $claims.tid -eq $TenantId -and $claims.oid -eq $OperatorObjectId -and $claims.aud -eq '6a8b4b39-c021-437c-b060-5a14a3fd65f3' -and 'full_access' -cin @($claims.scp -split ' ') -and (Test-VidStatusTokenTime $claims.exp $claims.nbf $nowSeconds) -and $claims.iss -in @("https://sts.windows.net/$TenantId/", "https://login.microsoftonline.com/$TenantId/v2.0")
         } catch { $tokenValid = $false }
         finally { $plain = $null; $claims = $null }
     }
@@ -106,7 +144,14 @@ function Get-VerifiedIdSetupStatus {
         try {
             $response = Invoke-VidStatusGet -Uri 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities' -AdminAccessToken $AdminAccessToken
             $all = if ($response -is [array]) { $response } else { $response.value }
-            $candidates = @($all | Where-Object { $_.didModel.did -eq $did -and "https://$Hostname" -in @($_.didModel.linkedDomainUrls | ForEach-Object { $_.TrimEnd('/') }) -and (-not $AuthorityId -or $_.id -eq $AuthorityId) })
+            $candidates = @($all | Where-Object {
+                $_.didModel.did -is [string] -and [string]::Equals($_.didModel.did, $did, [StringComparison]::Ordinal) -and
+                    @($_.didModel.linkedDomainUrls).Where({
+                        $_ -is [string] -and (
+                            [string]::Equals($_, $origin, [StringComparison]::OrdinalIgnoreCase) -or
+                            [string]::Equals($_, "$origin/", [StringComparison]::OrdinalIgnoreCase))
+                    }, 'First').Count -gt 0 -and (-not $AuthorityId -or $_.id -eq $AuthorityId)
+            })
             if ($candidates.Count -eq 1) {
                 $candidate = $candidates[0]
                 $vault = $candidate.keyVaultMetadata
