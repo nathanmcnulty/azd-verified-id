@@ -2,7 +2,22 @@
 
 ## Reporting a vulnerability
 
-Please use GitHub's private vulnerability reporting channel for this repository. Do not open a public issue containing tenant IDs, access tokens, signing material, deployment tokens, or other secrets. If private reporting is unavailable, contact the repository owner privately before disclosing details.
+Use [GitHub's private vulnerability reporting form](https://github.com/nathanmcnulty/azd-verified-id/security/advisories/new). If the form is unavailable, ask the repository owner to arrange a private channel. If you use a GitHub issue to ask how to make contact, share no vulnerability details. Do not include credentials, tokens, tenant identifiers, callback URLs, connection strings, deployment output, or private signing material in a report.
+
+## Supported versions
+
+| Version | Security support |
+| --- | --- |
+| `main` | Supported. Security fixes are developed on the default branch. |
+| Published releases | None have been published yet. When releases are published, the latest stable release will be supported while it remains latest; older releases will be unsupported unless listed here. |
+
+## Response targets
+
+The sole maintainer aims to acknowledge a private report within 7 calendar days and provide an initial triage or next-steps decision within 14 calendar days. These are targets, not a guarantee of emergency staffing or remediation time.
+
+## Safe disclosure
+
+Keep vulnerability details private until impact has been assessed and a fix, mitigation, or coordinated disclosure decision is available. Always redact credentials, tenant-specific values, bearer tokens, authorization codes, deployment tokens, and private signing material from any public disclosure, including after coordinated disclosure.
 
 ## Deployment boundaries
 
