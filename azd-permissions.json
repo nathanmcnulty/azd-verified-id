@@ -49,7 +49,7 @@
         {
           "path": "scripts/modules/VerifiedIdStatus.psm1",
           "documentationUrl": "https://learn.microsoft.com/en-us/entra/verified-id/admin-api",
-          "sha256": "cb3da66ecf141dc5c02b207cdc219276f2a32eecdcf29254b7ca150ec6e68556"
+          "sha256": "d415e89aec7955e3281480db5b2729c3151bd4a2fef97b4792e0f4c6b2c049f3"
         }
       ],
       "resource": "Verified ID Admin API (6a8b4b39-c021-437c-b060-5a14a3fd65f3)",

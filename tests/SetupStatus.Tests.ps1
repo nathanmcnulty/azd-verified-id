@@ -88,7 +88,7 @@ Describe 'Read-only setup status' {
         }
         It 'observes supported domain-link formats without granting authority readiness: <format>' -ForEach @(
             @{ format = 'DIF v1'; context = 'https://identity.foundation/.well-known/did-configuration/v1'; origin = 'https://did.example.com' },
-            @{ format = 'Microsoft Entra'; context = 'https://identity.foundation/.well-known/contexts/did-configuration-v0.0.jsonld'; origin = 'https://did.example.com/' }
+            @{ format = 'Microsoft Entra'; context = 'https://identity.foundation/.well-known/contexts/did-configuration-v0.0.jsonld'; origin = 'https://DID.Example.COM/' }
         ) {
             $script:linkContext = $context
             $linkClaims.vc.credentialSubject.origin = $origin
@@ -132,6 +132,68 @@ Describe 'Read-only setup status' {
             $linkClaims[$field] = $value
             $result = Get-VerifiedIdSetupStatus @target -AdminAccessToken $adminFixtureToken
             ($result.gates | Where-Object name -eq 'domain-link-document').state | Should -Be 'Pending'
+        }
+        It 'rejects ordinal lookalikes in link claims: <field>' -ForEach @(
+            @{ field = 'context' }, @{ field = 'iss' }, @{ field = 'sub' },
+            @{ field = 'id' }, @{ field = 'origin' }, @{ field = 'type' }
+        ) {
+            $mark = [char]0x00AD
+            switch ($field) {
+                'context' { $script:linkContext = $script:linkContext.Insert(8, $mark) }
+                'id' { $linkClaims.vc.credentialSubject.id = $linkClaims.vc.credentialSubject.id.Insert(3, $mark) }
+                'origin' { $linkClaims.vc.credentialSubject.origin = $linkClaims.vc.credentialSubject.origin.Insert(8, $mark) }
+                'type' { $linkClaims.vc.type[1] = $linkClaims.vc.type[1].Insert(6, $mark) }
+                default { $linkClaims[$field] = $linkClaims[$field].Insert(3, $mark) }
+            }
+            $result = Get-VerifiedIdSetupStatus @target -AdminAccessToken $adminFixtureToken
+            ($result.gates | Where-Object name -eq 'domain-link-document').state | Should -Be 'Pending'
+            $result.configurationReady | Should -BeFalse
+        }
+        It 'keeps malformed NumericDate claims pending in both token paths: <field> <kind>' -ForEach @(
+            @{ field = 'exp'; kind = 'boolean' }, @{ field = 'nbf'; kind = 'boolean' },
+            @{ field = 'exp'; kind = 'fraction' }, @{ field = 'nbf'; kind = 'fraction' },
+            @{ field = 'exp'; kind = 'string' }, @{ field = 'nbf'; kind = 'array' },
+            @{ field = 'nbf'; kind = 'null' }
+        ) {
+            $value = switch ($kind) {
+                'boolean' { $true }
+                'fraction' { $claims[$field] + 0.25 }
+                'string' { [string]$claims[$field] }
+                'array' { ,@($claims[$field]) }
+                'null' { $null }
+            }
+            $linkClaims[$field] = $value
+            $claims[$field] = $value
+            $malformed = New-FixtureToken $claims | ConvertTo-SecureString -AsPlainText -Force
+            $result = Get-VerifiedIdSetupStatus @target -AdminAccessToken $malformed
+            ($result.gates | Where-Object name -eq 'domain-link-document').state | Should -Be 'Pending'
+            ($result.gates | Where-Object name -eq 'admin-access').state | Should -Be 'Pending'
+            $result.configurationReady | Should -BeFalse
+            Should -Invoke Invoke-VidStatusGet -Times 0 -Exactly -ParameterFilter { $AdminAccessToken }
+        }
+        It 'rejects a nested array standing in for the credential or subject: <field>' -ForEach @(
+            @{ field = 'vc' }, @{ field = 'credentialSubject' }
+        ) {
+            if ($field -eq 'vc') { $linkClaims.vc = @($linkClaims.vc) }
+            else { $linkClaims.vc.credentialSubject = @($linkClaims.vc.credentialSubject) }
+            $result = Get-VerifiedIdSetupStatus @target
+            ($result.gates | Where-Object name -eq 'domain-link-document').state | Should -Be 'Pending'
+        }
+        It 'rejects duplicate JWT members and singleton-array payloads' {
+            foreach ($json in @('{"nbf":true,"nbf":0}', '[{"nbf":0}]')) {
+                $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+                { ConvertFrom-VidStatusJwt "e30.$payload.fixture" } | Should -Throw
+            }
+        }
+        It 'keeps lookalike authority bindings pending: <field>' -ForEach @(
+            @{ field = 'did' }, @{ field = 'linkedDomainUrls' }
+        ) {
+            $mark = [char]0x00AD
+            if ($field -eq 'did') { $authority.didModel.did = $authority.didModel.did.Insert(3, $mark) }
+            else { $authority.didModel.linkedDomainUrls = @("https://${mark}did.example.com/") }
+            $result = Get-VerifiedIdSetupStatus @target -AdminAccessToken $adminFixtureToken
+            ($result.gates | Where-Object name -eq 'authority').state | Should -Be 'Pending'
+            $result.configurationReady | Should -BeFalse
         }
         It 're-observes service readiness on resume rather than caching the previous result' {
             (Get-VerifiedIdSetupStatus @target -AdminAccessToken $adminFixtureToken).configurationReady | Should -BeTrue
