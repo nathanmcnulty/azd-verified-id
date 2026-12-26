@@ -3,11 +3,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Import-VidAzdEnvironment {
-    $values = & azd env get-values 2>&1
+    $values = & azd env get-values 2>$null
     if ($LASTEXITCODE -ne 0) {
-        throw "Unable to read the azd environment: $($values -join [Environment]::NewLine)"
+        throw 'Unable to read the selected azd environment.'
     }
 
+    # Never borrow target IDs left in the process by a different environment.
+    $env:AZURE_SUBSCRIPTION_ID = $null
+    $env:AZURE_TENANT_ID = $null
     foreach ($line in @($values)) {
         if ([string]::IsNullOrWhiteSpace($line) -or $line -notmatch '=') { continue }
         $parts = $line -split '=', 2
@@ -52,39 +55,93 @@ function Set-VidEnvironmentValue {
     Set-Item -Path "Env:$Name" -Value $Value
 }
 
-function Initialize-VidEnvironmentDefaults {
-    $domainWasSpecified = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('VERIFIED_ID_DOMAIN'))
-    if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-        throw "Azure CLI is required. Install it from https://aka.ms/installazurecli and run azd up again."
-    }
-    $accountJson = & az account show --output json 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        if (ConvertTo-VidBoolean -Value $env:AZD_VERIFIED_ID_NON_INTERACTIVE) {
-            throw "Azure CLI is not signed in. Run 'az login' for the target tenant before unattended deployment."
+function ConvertFrom-SubscriptionResponse {
+    param([object[]]$Lines, [int]$ExitCode, [string[]]$RequiredFields)
+
+    $failure = 'Cannot verify the selected subscription. Check the azd subscription, tenant and existing Azure CLI session.'
+    if ($ExitCode -ne 0 -or -not $Lines) { throw $failure }
+    $json = $Lines -join "`n"
+    try {
+        $options = [System.Text.Json.JsonDocumentOptions]::new()
+        $options.AllowDuplicateProperties = $false
+        $document = [System.Text.Json.JsonDocument]::Parse($json, $options)
+        try {
+            if ($document.RootElement.ValueKind -ne 'Object') { throw $failure }
+            $result = $json | ConvertFrom-Json -NoEnumerate
+            if ($null -ne $result.PSObject.Properties['error']) { throw $failure }
+        } finally { $document.Dispose() }
+    } catch { throw $failure }
+    foreach ($name in $RequiredFields) {
+        $field = $result.PSObject.Properties[$name]
+        if ($null -eq $field -or $field.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($field.Value)) {
+            throw 'Missing or invalid subscription metadata. Verify the selected subscription, tenant, state and Azure cloud.'
         }
-        Write-VidStep 'Azure sign-in'
-        Write-VidInfo 'A browser will open. Sign in with the administrator account for the target tenant.'
-        $loginOutput = & az login --output none 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "Azure CLI sign-in failed: $($loginOutput -join ' ')" }
-        $accountJson = & az account show --output json 2>&1
-        if ($LASTEXITCODE -ne 0) { throw 'Azure CLI sign-in completed without selecting an active subscription.' }
     }
-    $account = $accountJson | ConvertFrom-Json
-    $selectedSubscriptionId = Get-VidEnvironmentValue -Name 'AZURE_SUBSCRIPTION_ID'
-    if (-not [string]::IsNullOrWhiteSpace($selectedSubscriptionId) -and $account.id -ne $selectedSubscriptionId) {
-        $setAccountOutput = & az account set --subscription $selectedSubscriptionId 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "Azure CLI could not select azd subscription '$selectedSubscriptionId': $($setAccountOutput -join ' ')" }
-        $accountJson = & az account show --output json 2>&1
-        if ($LASTEXITCODE -ne 0) { throw 'Azure CLI could not read the selected azd subscription.' }
-        $account = $accountJson | ConvertFrom-Json
+    return $result
+}
+
+function Get-VidVerifiedSubscription {
+    param([string]$SubscriptionId, [string]$TenantId)
+
+    $selected = Get-VidEnvironmentValue -Name 'AZURE_SUBSCRIPTION_ID' -Required
+    $expected = Get-VidEnvironmentValue -Name 'AZURE_TENANT_ID' -Required
+    foreach ($id in @($selected, $expected)) {
+        $parsed = [guid]::Empty
+        if (-not [guid]::TryParseExact($id, 'D', [ref]$parsed) -or $parsed -eq [guid]::Empty -or $id.Length -ne 36) {
+            throw 'Set AZURE_SUBSCRIPTION_ID and AZURE_TENANT_ID to the approved IDs in the selected azd environment.'
+        }
+    }
+    if (($PSBoundParameters.ContainsKey('SubscriptionId') -and -not [string]::Equals($SubscriptionId, $selected, [StringComparison]::OrdinalIgnoreCase)) -or
+        ($PSBoundParameters.ContainsKey('TenantId') -and -not [string]::Equals($TenantId, $expected, [StringComparison]::OrdinalIgnoreCase))) {
+        throw 'The operation target differs from the selected azd subscription or tenant.'
     }
 
-    $organizationJson = & az rest --method get --url 'https://graph.microsoft.com/v1.0/organization?$select=displayName,verifiedDomains' --output json 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Unable to discover the tenant organization and verified domains from Microsoft Graph. $($organizationJson -join ' ')"
+    $lines = & az account show --subscription $selected --output json --only-show-errors 2>$null
+    $account = ConvertFrom-SubscriptionResponse -Lines $lines -ExitCode $LASTEXITCODE -RequiredFields id,tenantId,state,environmentName
+    if (-not [string]::Equals($account.id, $selected, [StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals($account.tenantId, $expected, [StringComparison]::OrdinalIgnoreCase) -or -not $account.environmentName.Equals('AzureCloud')) {
+        throw 'Azure CLI must identify the selected subscription in the expected AzureCloud tenant.'
     }
-    $organization = ($organizationJson | ConvertFrom-Json).value | Select-Object -First 1
-    if ($null -eq $organization) { throw 'Microsoft Graph did not return the tenant organization.' }
+    if (-not $account.state.Equals('Enabled')) { throw 'Azure CLI subscription state must be Enabled.' }
+
+    # The CLI account list is cached. Require a separate live ARM read for every check.
+    $uri = "https://management.azure.com/subscriptions/${selected}?api-version=2022-12-01"
+    $lines = & az rest --method get --subscription $selected --url $uri --output json --only-show-errors 2>$null
+    $arm = ConvertFrom-SubscriptionResponse -Lines $lines -ExitCode $LASTEXITCODE -RequiredFields subscriptionId,tenantId,state
+    if (-not [string]::Equals($arm.subscriptionId, $selected, [StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals($arm.tenantId, $expected, [StringComparison]::OrdinalIgnoreCase) -or
+        ($null -ne $arm.PSObject.Properties['id'] -and ($arm.id -isnot [string] -or -not [string]::Equals($arm.id, "/subscriptions/$selected", [StringComparison]::OrdinalIgnoreCase)))) {
+        throw 'ARM did not confirm the selected subscription and expected tenant.'
+    }
+    if (-not $arm.state.Equals('Enabled')) { throw 'ARM subscription state must be Enabled.' }
+    return $account
+}
+
+function Initialize-VidEnvironmentDefaults {
+    $domainWasSpecified = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('VERIFIED_ID_DOMAIN'))
+    $account = Get-VidVerifiedSubscription
+    $graphToken = Get-VidGraphAccessToken -TenantId $account.tenantId
+    $claims = Get-VidJwtPayload -Token $graphToken
+    $operatorId = [guid]::Empty
+    if (-not [guid]::TryParseExact($claims.oid, 'D', [ref]$operatorId) -or $operatorId -eq [guid]::Empty) {
+        throw 'Microsoft Graph requires a delegated operator ID.'
+    }
+    $organizations = Invoke-VidGraphRequest -Method GET -Path '/organization?$select=id,displayName,verifiedDomains' -AccessToken $graphToken
+    if ($null -eq $organizations -or $organizations -is [array] -or $null -eq $organizations.PSObject.Properties['value'] -or
+        $organizations.value -isnot [array] -or $organizations.value.Length -ne 1 -or
+        $null -ne $organizations.PSObject.Properties['@odata.nextLink'] -or $null -ne $organizations.PSObject.Properties['error']) {
+        throw 'Microsoft Graph did not return the tenant organization as a single complete result.'
+    }
+    $organization = $organizations.value[0]
+    if ($null -eq $organization -or $null -eq $organization.PSObject.Properties['id'] -or
+        $organization.id -isnot [string] -or -not [string]::Equals($organization.id, $account.tenantId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Microsoft Graph organization does not match the expected tenant.'
+    }
+    $me = Invoke-VidGraphRequest -Method GET -Path '/me?$select=id' -AccessToken $graphToken
+    if ($null -eq $me -or $null -eq $me.PSObject.Properties['id'] -or
+        $me.id -isnot [string] -or -not [string]::Equals($me.id, $claims.oid, [StringComparison]::OrdinalIgnoreCase) -or $null -ne $me.PSObject.Properties['error']) {
+        throw 'Microsoft Graph operator does not match the delegated identity.'
+    }
     $verifiedDomains = @($organization.verifiedDomains)
     $primaryDomain = $verifiedDomains | Where-Object { $_.isDefault -and -not $_.isInitial } | Select-Object -First 1
     if ($null -eq $primaryDomain) { $primaryDomain = $verifiedDomains | Where-Object { -not $_.isInitial } | Select-Object -First 1 }
@@ -105,8 +162,6 @@ function Initialize-VidEnvironmentDefaults {
 
     $token = (Get-VidSha256Hex -Value "$($account.id):$safeEnvironmentName").Substring(0, 8)
     $defaults = [ordered]@{
-        AZURE_SUBSCRIPTION_ID = [string]$account.id
-        AZURE_TENANT_ID = [string]$account.tenantId
         AZURE_LOCATION = 'westus2'
         AZURE_RESOURCE_GROUP_NAME = "rg-verified-id-$safeEnvironmentName"
         VERIFIED_ID_DISPLAY_NAME = $defaultDisplayName
@@ -132,7 +187,6 @@ function Initialize-VidEnvironmentDefaults {
         VERIFIED_ID_REQUEST_SP_ID = ''
         VERIFIED_ID_ALLOW_PREMIUM = 'false'
         VERIFIED_ID_SKIP_TENANT_BOOTSTRAP = 'false'
-        VERIFIED_ID_RESET_TENANT_ON_DOWN = 'false'
     }
 
     foreach ($entry in $defaults.GetEnumerator()) {
@@ -143,11 +197,7 @@ function Initialize-VidEnvironmentDefaults {
 
     Set-VidEnvironmentValue -Name 'VERIFIED_ID_TENANT_PRIMARY_DOMAIN' -Value $primaryDomain.name
 
-    $userObjectId = & az ad signed-in-user show --query id --output tsv 2>&1
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$userObjectId)) {
-        throw "Unable to determine the signed-in user object ID. $($userObjectId -join ' ')"
-    }
-    Set-VidEnvironmentValue -Name 'VERIFIED_ID_DEPLOYER_OBJECT_ID' -Value ([string]$userObjectId).Trim()
+    Set-VidEnvironmentValue -Name 'VERIFIED_ID_DEPLOYER_OBJECT_ID' -Value $me.id
 
     $vaultName = Get-VidEnvironmentValue -Name 'VERIFIED_ID_KEY_VAULT_NAME' -Required
     $resourceGroupName = Get-VidEnvironmentValue -Name 'AZURE_RESOURCE_GROUP_NAME' -Required
@@ -177,8 +227,8 @@ function Initialize-VidEnvironmentDefaults {
     }
 
     $staticWebAppName = Get-VidEnvironmentValue -Name 'VERIFIED_ID_STATIC_WEB_APP_NAME' -Required
-    $staticWebAppId = "/subscriptions/$($account.id)/resourceGroups/$resourceGroupName/providers/Microsoft.Web/staticSites/$staticWebAppName"
-    $staticWebAppJson = & az resource show --ids $staticWebAppId --api-version 2024-11-01 --output json 2>$null
+    $staticWebAppJson = & az resource show --subscription $account.id --resource-group $resourceGroupName `
+        --resource-type Microsoft.Web/staticSites --name $staticWebAppName --api-version 2024-11-01 --output json 2>$null
     if ($LASTEXITCODE -eq 0) {
         $staticWebApp = $staticWebAppJson | ConvertFrom-Json
         if ($staticWebApp.tags.'azd-env-name' -ne $environmentName -or $staticWebApp.tags.solution -ne 'azd-verified-id') {

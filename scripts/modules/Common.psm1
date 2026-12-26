@@ -155,6 +155,8 @@ function Invoke-VidRestMethod {
     $attempt = 0
     while ($true) {
         $attempt++
+        # Recheck even after a retry delay, before each Graph or Admin API write.
+        if ($Method -ne 'GET') { $null = Get-VidVerifiedSubscription }
         try {
             $parameters = @{
                 Method = $Method

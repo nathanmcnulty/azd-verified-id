@@ -106,7 +106,8 @@ function Add-VidKeyVaultAccessPolicy {
             }
         } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $bodyPath -Encoding utf8NoBOM
 
-        $result = & az rest --method put --url $uri --body "@$bodyPath" --output none 2>&1
+        $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId -TenantId $TenantId
+        $result = & az rest --method put --subscription $SubscriptionId --url $uri --body "@$bodyPath" --output none 2>&1
         if ($LASTEXITCODE -ne 0) { throw "Unable to add Key Vault policy for '$ObjectId': $($result -join ' ')" }
     } finally {
         Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
@@ -467,6 +468,8 @@ function Invoke-VidTenantOptOut {
         [AllowNull()][scriptblock]$DelayInvoker
     )
 
+    # Retain the injected protocol fixture only. Never send a live tenant reset.
+    if ($null -eq $RequestInvoker) { throw 'Tenant-wide opt-out is disabled.' }
     $myAccountPath = '/v1.0/verifiableCredentials/organizationSettings/myAccount'
     Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
         Method = 'POST'; Path = $myAccountPath; AccessToken = $AccessToken

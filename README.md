@@ -32,15 +32,18 @@ For the simplest first deployment, use a **Global Administrator** account. Some 
 
 ## Quick Start
 
-Open PowerShell in a new, empty folder and run:
+Use existing authorized Azure CLI and azd sessions. In an empty folder, initialize the template, select the azd environment, and supply the approved subscription and its independently expected tenant before running the hooks. Replace the placeholders with your own IDs.
 
 ```powershell
-azd init -t nathanmcnulty/azd-verified-id && azd up
+azd init -t nathanmcnulty/azd-verified-id
+azd env set AZURE_SUBSCRIPTION_ID "<subscription-guid>"
+azd env set AZURE_TENANT_ID "<tenant-guid>"
+azd up
 ```
 
 Follow the instructions shown in the terminal. The deployment will:
 
-1. Ask you to sign in to Azure if needed.
+1. Verify the selected Enabled AzureCloud subscription and tenant without changing the Azure CLI default.
 2. Ask you to confirm the organization name shown on the credential.
 3. Ask you to confirm the public Verified ID hostname.
 4. Ask whether the signing Key Vault should be protected from permanent deletion.
@@ -122,15 +125,15 @@ The template verifies the existing authority and credential instead of replacing
 | --- | --- |
 | `DnsActionRequired` | Create the TXT and CNAME records printed by the deployment, then run `azd hooks run postprovision`. |
 | Domain validation is still pending | Wait a few minutes for DNS propagation, then run the postprovision command again. |
-| The wrong tenant or subscription is selected | Run `az logout`, then `az login --tenant <tenant-id>` and retry. |
+| The wrong tenant or subscription is selected | Check the two azd target IDs and the existing signed-in sessions before retrying. |
 | `AADSTS700016` references an unfamiliar application ID | Close that old browser tab. It belongs to a temporary application from an earlier timed-out run and has already been deleted. |
 | Browser sign-in is unavailable | Resolve the normal operating-system or browser authentication requirement before retrying; this template does not use device-code authentication. |
 
 ## Removing the Deployment
 
-Do not delete the Key Vault or Static Web App independently. They are part of the Verified ID authority.
+**The template blocks every `azd down`, including infrastructure-only deployments.** The hook cannot verify exclusive ownership of the deletion scope or rule out an active authority, signing keys or DNS dependencies. The legacy `VERIFIED_ID_RESET_TENANT_ON_DOWN` option and hostname confirmations cannot authorize removal.
 
-Tenant reset is intentionally protected because it invalidates issued credentials. Read [Removal and tenant reset](docs/advanced-configuration.md#removal-and-tenant-reset) before using `azd down`.
+Keep the vault, DID site, DNS records and environment state intact. Use [read-only setup status](docs/read-only-setup-status.md) for observations and arrange a separate ownership and dependency review. [Removal and tenant reset](docs/advanced-configuration.md#removal-and-tenant-reset) explains the limited recovery path for recorded temporary admin objects.
 
 ## More Information
 

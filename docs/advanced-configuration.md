@@ -2,7 +2,9 @@
 
 The default configuration is designed for a guided `azd init` and `azd up` deployment. Change these values only when the organization requires different names, regions, branding, or automation behavior.
 
-The guided command prompts for the issuer display name, Verified ID hostname, and purge protection. Standard azd prompts select the environment, subscription, and Azure location. A GUI can set these values before deployment to suppress the corresponding questions.
+The guided command prompts for the issuer display name, Verified ID hostname, and purge protection. Set `AZURE_SUBSCRIPTION_ID` and `AZURE_TENANT_ID` explicitly in the selected azd environment before deployment. Obtain the expected tenant independently. The hooks never switch the CLI default or initiate CLI sign-in. They require an existing session for the selected Enabled AzureCloud subscription, even if the CLI default is a different subscription.
+
+The hooks verify the explicitly selected CLI account and perform a separate subscription GET against Azure Resource Manager (ARM). Graph discovery checks the organization and signed-in operator against one delegated identity before writing defaults. The scripts repeat the ARM check before their own writes. The hooks cannot check each internal azd or Bicep operation. Keep separate authorization and target checks for those operations.
 
 Set an option before deployment with:
 
@@ -14,6 +16,8 @@ azd env set <NAME> <VALUE>
 
 | Name | Default | Purpose |
 | --- | --- | --- |
+| `AZURE_SUBSCRIPTION_ID` | Required | Exact subscription GUID |
+| `AZURE_TENANT_ID` | Required | Independently expected tenant GUID |
 | `AZURE_LOCATION` | `westus2` | Azure region for the Key Vault and resource group |
 | `VERIFIED_ID_STATIC_WEB_APP_LOCATION` | `eastus2` | Azure region for the public DID website |
 | `VERIFIED_ID_DISPLAY_NAME` | Tenant organization name | Name shown as the authority and credential issuer |
@@ -116,18 +120,16 @@ Useful status values are stored in the azd environment:
 
 ## Removal and Tenant Reset
 
-Normal `azd down` removes Azure resources but does not reset the Verified ID tenant. Removing those resources while an authority remains configured breaks that authority, so the command requires confirmation.
+The predown hook **always stops `azd down`** after reading local azd state. This applies even when bootstrap was skipped or no authority ID is recorded. A hostname, matching tags or an empty local ID cannot establish the complete deletion scope, exclusive ownership or the absence of active signing and DNS dependencies. The hook performs no sign-in, tenant reset, My Account changes, resource deletion or state clearing.
 
-Tenant-wide opt-out is appropriate only for a dedicated test tenant or an intentional permanent reset. It invalidates every issued credential and removes all authorities and contracts.
+`VERIFIED_ID_RESET_TENANT_ON_DOWN=true` is retired. Invalid values also stop the hook. Neither `AZD_VERIFIED_ID_CONFIRM_TENANT_RESET_DOMAIN` nor `AZD_VERIFIED_ID_CONFIRM_RESOURCE_DELETE_DOMAIN` overrides this guard. A false reset flag does not enable resource removal.
 
-```powershell
-azd env set VERIFIED_ID_RESET_TENANT_ON_DOWN true
-azd down --purge
-```
+### Recovery after an interruption
 
-The teardown hook clears My Account settings, waits for every authority to disappear, deletes Azure resources, and purges the Key Vault. Interactive confirmation requires typing the configured hostname.
-
-For noninteractive reset, set `AZD_VERIFIED_ID_CONFIRM_TENANT_RESET_DOMAIN` in the process environment to the exact hostname. Noninteractive resource deletion without tenant reset similarly requires `AZD_VERIFIED_ID_CONFIRM_RESOURCE_DELETE_DOMAIN`.
+1. Preserve the azd environment, recorded IDs, pending marker, signing vault, DID site and DNS records. Use [read-only setup status](read-only-setup-status.md) for current observations. A pending create blocks initialization, provisioning, resume and teardown.
+2. For recorded temporary admin objects only, verify their IDs and the recorded tenant. The separate `./scripts/Remove-OrphanedAdminApplication.ps1 -ExpectedTenantId <tenant-guid>` command supports `-WhatIf` and prompts for confirmation by default. It checks the selected Enabled subscription and tenant. It cannot remove the authority, vault or site, and it leaves the pending marker intact.
+3. Before an authorized resume, have the operator reconcile the create outcome, exact authority, domain, vault and signing material. Preserve the confirmed authority ID before resolving pending intent. An empty page or missing local ID is insufficient.
+4. For decommissioning, obtain separate review of the complete resource inventory, ownership, shared resources, DNS, active credentials and signing dependencies. The template provides no automated removal path.
 
 ## Wizard Integration
 

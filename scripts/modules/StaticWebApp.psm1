@@ -98,7 +98,8 @@ function Get-VidStaticWebAppDeploymentToken {
     )
 
     $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/staticSites/$StaticWebAppName/listSecrets?api-version=$($script:StaticWebAppApiVersion)"
-    $output = & az rest --method post --url $uri --output json 2>&1
+    $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId
+    $output = & az rest --method post --subscription $SubscriptionId --url $uri --output json 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Unable to retrieve the Static Web App deployment token: $($output -join ' ')" }
     $token = ($output | ConvertFrom-Json).properties.apiKey
     if ([string]::IsNullOrWhiteSpace($token)) { throw 'Static Web App did not return a deployment token.' }
@@ -107,10 +108,12 @@ function Get-VidStaticWebAppDeploymentToken {
 
 function Publish-VidStaticWebAppContent {
     param(
+        [Parameter(Mandatory)][string]$SubscriptionId,
         [Parameter(Mandatory)][string]$ContentRoot,
         [Parameter(Mandatory)][string]$DeploymentToken
     )
 
+    $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId
     $client = Get-VidStaticSitesClient
     $variables = @{
         DEPLOYMENT_ACTION = 'upload'
@@ -121,6 +124,7 @@ function Publish-VidStaticWebAppContent {
         APP_LOCATION = $ContentRoot
         VERBOSE = 'false'
     }
+    $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId
     $previous = @{}
     foreach ($entry in $variables.GetEnumerator()) {
         $previous[$entry.Key] = [Environment]::GetEnvironmentVariable($entry.Key, 'Process')
@@ -145,7 +149,8 @@ function Get-VidStaticWebAppCustomDomain {
     )
 
     $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/staticSites/$StaticWebAppName/customDomains/${Hostname}?api-version=$($script:StaticWebAppApiVersion)"
-    $output = & az rest --method get --url $uri --output json 2>&1
+    $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId
+    $output = & az rest --method get --subscription $SubscriptionId --url $uri --output json 2>&1
     if ($LASTEXITCODE -eq 0) { return $output | ConvertFrom-Json }
     if (($output -join ' ') -match 'NotFound|ResourceNotFound|404') { return $null }
     throw "Unable to read Static Web App custom domain '$Hostname': $($output -join ' ')"
@@ -164,7 +169,8 @@ function Request-VidStaticWebAppCustomDomain {
     try {
         @{ properties = @{ validationMethod = 'dns-txt-token' } } | ConvertTo-Json -Depth 10 |
             Set-Content -LiteralPath $bodyPath -Encoding utf8NoBOM
-        $output = & az rest --method put --url "${baseUri}?api-version=$($script:StaticWebAppApiVersion)" --body "@$bodyPath" --output json 2>&1
+        $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId
+        $output = & az rest --method put --subscription $SubscriptionId --url "${baseUri}?api-version=$($script:StaticWebAppApiVersion)" --body "@$bodyPath" --output json 2>&1
         if ($LASTEXITCODE -ne 0 -and ($output -join ' ') -notmatch 'Conflict|already exists') {
             throw "Unable to request custom domain '$Hostname': $($output -join ' ')"
         }
@@ -200,7 +206,8 @@ function Invoke-VidStaticWebAppCustomDomainValidation {
     try {
         @{ properties = @{ validationMethod = 'dns-txt-token' } } | ConvertTo-Json -Depth 10 |
             Set-Content -LiteralPath $bodyPath -Encoding utf8NoBOM
-        $output = & az rest --method post --url $uri --body "@$bodyPath" --output none 2>&1
+        $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId
+        $output = & az rest --method post --subscription $SubscriptionId --url $uri --body "@$bodyPath" --output none 2>&1
         if ($LASTEXITCODE -ne 0) {
             $detail = $output -join ' '
             if ($detail -notmatch 'CNAME Record is invalid|TXT Record is invalid|validation token|Cannot find Hostname') {
@@ -254,7 +261,7 @@ function Deploy-VidDocumentsAndDomain {
     try {
         $deploymentToken = Get-VidStaticWebAppDeploymentToken -SubscriptionId $SubscriptionId `
             -ResourceGroupName $ResourceGroupName -StaticWebAppName $StaticWebAppName
-        Publish-VidStaticWebAppContent -ContentRoot $contentRoot -DeploymentToken $deploymentToken
+        Publish-VidStaticWebAppContent -SubscriptionId $SubscriptionId -ContentRoot $contentRoot -DeploymentToken $deploymentToken
     } finally {
         $deploymentToken = $null
         Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue

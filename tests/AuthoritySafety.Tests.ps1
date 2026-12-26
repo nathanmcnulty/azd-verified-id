@@ -15,7 +15,14 @@ Describe 'Organization defaults under strict mode' {
             if ($fixture.values.ContainsKey($Name)) { return $fixture.values[$Name] }
             return $Default
         }
-        # A local CLI double supplies actual JSON to the production parser.
+        Mock Get-VidVerifiedSubscription -ModuleName AzdEnvironment { [pscustomobject]@{ id = 'sub'; tenantId = '22222222-2222-2222-2222-222222222222' } }
+        Mock Get-VidGraphAccessToken -ModuleName AzdEnvironment { 'fixture' }
+        Mock Get-VidJwtPayload -ModuleName AzdEnvironment { [pscustomobject]@{ oid = '33333333-3333-3333-3333-333333333333' } }
+        Mock Invoke-VidGraphRequest -ModuleName AzdEnvironment {
+            if ($Path -like '/me?*') { return [pscustomobject]@{ id = '33333333-3333-3333-3333-333333333333' } }
+            foreach ($org in $fixture.organizations) { $org.id = '22222222-2222-2222-2222-222222222222' }
+            @{ value = $fixture.organizations } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        }
         $previousExit = $global:LASTEXITCODE
         & (Get-Module AzdEnvironment -All | Select-Object -First 1) {
             param($fixture)
@@ -23,9 +30,6 @@ Describe 'Organization defaults under strict mode' {
             function script:az {
                 $global:LASTEXITCODE = 0
                 switch ($args[0]) {
-                    account { return '{"id":"sub","tenantId":"tenant"}' }
-                    rest { return (@{ value = $script:graphFixture.organizations } | ConvertTo-Json -Depth 6) }
-                    ad { return 'fixture-user' }
                     keyvault { $global:LASTEXITCODE = 1 }
                     resource { $global:LASTEXITCODE = 1 }
                     default { throw 'Unexpected CLI request' }
@@ -250,7 +254,7 @@ Describe 'Authority creation and reconciliation' {
 
 Describe 'Interrupted creation hook boundaries' {
     It 'blocks <hook> before setup or teardown when intent remains' -ForEach @(
-        @{ hook = 'postprovision' }, @{ hook = 'predown' }
+        @{ hook = 'initialize-environment' }, @{ hook = 'preprovision' }, @{ hook = 'postprovision' }, @{ hook = 'predown' }
     ) {
         $path = Join-Path $PSScriptRoot "../scripts/$hook.ps1"
         $previous = $env:VERIFIED_ID_AUTHORITY_CREATE_PENDING
