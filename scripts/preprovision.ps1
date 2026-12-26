@@ -44,6 +44,10 @@ if (-not $skipTenantBootstrap) {
 }
 
 $account = Get-VidVerifiedSubscription
+if ($env:VERIFIED_ID_ENVIRONMENT_INSTANCE -or $env:VERIFIED_ID_PROVISIONING_GENERATION -or $env:VERIFIED_ID_SITE_GENERATION -or $env:VERIFIED_ID_VAULT_GENERATION) {
+    Import-Module (Join-Path $PSScriptRoot 'modules/VidCleanup.psm1') -Force
+    Register-VidProvisioningAttempt
+}
 Write-VidStep 'Verified ID deployment preflight'
 Write-VidInfo "Tenant: $($account.tenantId)"
 Write-VidInfo "Subscription: $($account.name) ($($account.id))"

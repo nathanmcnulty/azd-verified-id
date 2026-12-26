@@ -3,11 +3,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Import-VidAzdEnvironment {
+    param([string[]]$SelectedKeys)
     $values = & azd env get-values 2>$null
     if ($LASTEXITCODE -ne 0) {
         throw 'Unable to read the selected azd environment.'
     }
 
+    if ($SelectedKeys) {
+        # Cleanup cannot inherit successful history or IDs from a different environment.
+        foreach ($key in $SelectedKeys) { [Environment]::SetEnvironmentVariable($key, $null) }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
     # Never borrow target IDs left in the process by a different environment.
     $env:AZURE_SUBSCRIPTION_ID = $null
     $env:AZURE_TENANT_ID = $null
@@ -15,6 +21,11 @@ function Import-VidAzdEnvironment {
         if ([string]::IsNullOrWhiteSpace($line) -or $line -notmatch '=') { continue }
         $parts = $line -split '=', 2
         $name = $parts[0].Trim()
+        if ($SelectedKeys) {
+            if ($name -notin $SelectedKeys) { continue }
+            if ($name -cnotin $SelectedKeys) { throw 'Invalid selected environment key casing.' }
+            if (-not $seen.Add($name)) { throw 'Ambiguous selected environment.' }
+        }
         $value = $parts[1].Trim()
         if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
             $value = $value.Substring(1, $value.Length - 2).Replace('\"', '"')

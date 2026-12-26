@@ -1,0 +1,490 @@
+BeforeAll {
+    $module = Import-Module "$PSScriptRoot/../scripts/modules/VidCleanup.psm1" -Force -PassThru
+    $environmentModule = & $module { Get-Module AzdEnvironment }
+    $status = & $module { $script:statusModule }
+
+    function New-ReadToken($Audience, $Operator, $Permission) {
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $json = @{
+            tid=$tenant; oid=$Operator; aud=$Audience; scp=$Permission
+            iss="https://sts.windows.net/$tenant/"; exp=$now+900; nbf=$now-5
+        } | ConvertTo-Json -Compress
+        $body = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+','-').Replace('/','_')
+        return ConvertTo-SecureString "synthetic.$body.fixture" -AsPlainText -Force
+    }
+
+    function Start-Fixture {
+        $f.window | ConvertTo-Json -Depth 8 | Set-Content $f.windowPath
+        $f.intent = Save-VidProvisioningEvidence -Phase Before -ArmAccessToken $arm -WindowPath $f.windowPath
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = ([string]('site' -in $f.reused)).ToLowerInvariant()
+        $f.values.VERIFIED_ID_KEY_VAULT_EXISTS = ([string]('vault' -in $f.reused)).ToLowerInvariant()
+    }
+
+    function Set-FixtureOutputs {
+        Register-VidProvisioningAttempt
+        $f.provisioned = $true
+        $f.createdAt = [DateTimeOffset]::UtcNow.UtcDateTime.ToString('o')
+        $f.values.AZURE_RESOURCE_GROUP = 'rg'
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_ID = $site
+        $f.values.VERIFIED_ID_KEY_VAULT_ID = $vault
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_HOSTNAME = 'sample.azurestaticapps.net'
+        $f.values.VERIFIED_ID_DID = 'did:web:did.example.test'
+        $f.values.VERIFIED_ID_ORIGIN = 'https://did.example.test/'
+        $f.values.VERIFIED_ID_PROVISIONING_STATUS = 'InfrastructureOnly'
+        foreach ($name in 'EMPLOYEE','MY_ACCOUNT','DOMAIN_VALIDATION','TENANT') {
+            $f.values["VERIFIED_ID_$($name)_STATUS"] = 'NotReconciled'
+        }
+    }
+
+    function Complete-Fixture {
+        Start-Fixture
+        Set-FixtureOutputs
+        $f.receipt = Save-VidProvisioningEvidence -Phase After -ArmAccessToken $arm
+        $f.custody = $f.window.Clone()
+        $f.custody.start = $f.receipt.completed
+        $f.custody.siteHost = $f.receipt.siteHost
+        $f.custody.instance = $f.intent.instance
+        $f.custody.generation = $f.intent.generation
+        foreach ($key in 'exclusiveEndpointCustody','noExternalRoutes','noExternalConsumers','noSharedDependencies','noVaultConsumers') {
+            $f.custody[$key] = $true
+        }
+        $f.calls.Clear()
+    }
+
+    function Read-Plan {
+        $f.custody | ConvertTo-Json -Depth 8 | Set-Content $f.custodyPath
+        Get-VidCleanupPlan -ArmAccessToken $arm -AdminAccessToken $admin -CustodyPath $f.custodyPath
+    }
+}
+
+Describe 'Prospective infrastructure-only ownership and read-only planning' {
+    BeforeEach {
+        $tenant = '11111111-1111-1111-1111-111111111111'
+        $sub = '22222222-2222-2222-2222-222222222222'
+        $operator = '33333333-3333-3333-3333-333333333333'
+        $group = "/subscriptions/$sub/resourceGroups/rg"
+        $site = "$group/providers/Microsoft.Web/staticSites/site"
+        $vault = "$group/providers/Microsoft.KeyVault/vaults/vault"
+        $other = "$group/providers/Microsoft.Network/dnsZones/example.test"
+        $arm = New-ReadToken 'https://management.azure.com/' $operator 'user_impersonation'
+        $admin = New-ReadToken '6a8b4b39-c021-437c-b060-5a14a3fd65f3' $operator 'full_access'
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $scope = @{tenant=$tenant; subscription=$sub; operator=$operator; environment='test'; group=$group; vault=$vault; site=$site; domain='did.example.test'}
+        $f = @{
+            path = "$TestDrive/$([guid]::NewGuid())"; windowPath = "$TestDrive/window.json"; custodyPath = "$TestDrive/custody.json"
+            window = @{scope=$scope; start=$now-60; end=$now+600; windowId=[guid]::NewGuid().ToString(); exclusive=$true}
+            calls = [Collections.Generic.List[string]]::new()
+            createdAt=$null; breakAt=''; denyAdmin=$false
+            reused = @('group'); statusCode = 'Created'; provisioned = $false; correlation = [guid]::NewGuid().ToString()
+            values = @{
+                AZURE_TENANT_ID=$tenant; AZURE_SUBSCRIPTION_ID=$sub; AZURE_RESOURCE_GROUP_NAME='rg'; AZURE_ENV_NAME='test'
+                VERIFIED_ID_DEPLOYER_OBJECT_ID=$operator; VERIFIED_ID_DOMAIN='did.example.test'
+                VERIFIED_ID_STATIC_WEB_APP_NAME='site'; VERIFIED_ID_KEY_VAULT_NAME='vault'; VERIFIED_ID_SKIP_TENANT_BOOTSTRAP='true'
+            }
+            subscription = @{subscriptionId=$sub;tenantId=$tenant;state='Enabled'}
+            authorities = @{value=@()}
+            unrelated = $other
+        }
+        $prior = @{}
+        $priorExit = $global:LASTEXITCODE
+        foreach ($envKey in [Environment]::GetEnvironmentVariables().Keys) {
+            if ($envKey -match '^(VERIFIED_ID_|AZURE_)') { $prior[$envKey] = [Environment]::GetEnvironmentVariable($envKey) }
+        }
+        & $environmentModule {
+            param($fixture)
+            $script:fixture = $fixture
+            function script:azd {
+                $f = $script:fixture
+                $global:LASTEXITCODE = 0
+                $f.calls.Add("azd $($args[0]) $($args[1])")
+                if ("$($args[0]) $($args[1])" -eq 'env get-values') {
+                    foreach ($key in $f.values.Keys) { "$key=$($f.values[$key])" }
+                } elseif ($args[1] -eq 'set') {
+                    $f.values[$args[2]] = $args[-1]
+                } else { throw 'Unexpected environment call.' }
+            }
+            function script:az {
+                $f = $script:fixture
+                $scope = $f.window.scope
+                $global:LASTEXITCODE = 0
+                if ($args[[array]::IndexOf($args,'--subscription')+1] -ne $scope.subscription) { throw 'Wrong subscription.' }
+                if ($args[0] -eq 'account' -and $args[1] -eq 'show') {
+                    $f.calls.Add('account')
+                    return (@{id=$scope.subscription;tenantId=$scope.tenant;state='Enabled';environmentName='AzureCloud'} | ConvertTo-Json)
+                }
+                if ($args[0] -ne 'rest' -or $args[2] -ne 'get' -or
+                    $args[[array]::IndexOf($args,'--url')+1] -ne "https://management.azure.com/subscriptions/$($scope.subscription)?api-version=2022-12-01") {
+                    throw 'Unexpected ARM call.'
+                }
+                $f.calls.Add('subscription')
+                $f.subscription | ConvertTo-Json
+            }
+        } $f
+        & $status {
+            param($fixture)
+            $script:fixture = $fixture
+            function script:Invoke-RestMethod {
+                param($Method, $Uri, $StatusCodeVariable, $ResponseHeadersVariable, $MaximumRedirection)
+                $f = $script:fixture
+                if ($Method -ne 'Get' -or $MaximumRedirection -ne 0 -or
+                    $Uri -ne 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities') { throw 'Unexpected tenant route.' }
+                $f.calls.Add('authorities')
+                if ($f.denyAdmin) { throw '403 synthetic' }
+                Set-Variable -Name $StatusCodeVariable -Scope 1 -Value 200
+                Set-Variable -Name $ResponseHeadersVariable -Scope 1 -Value @{}
+                return ($f.authorities | ConvertTo-Json -Depth 10 | ConvertFrom-Json)
+            }
+        } $f
+        & $module {
+            param($fixture)
+            $script:fixture = $fixture
+            function script:Get-JournalPath { $script:fixture.path }
+            function script:Invoke-WebRequest {
+                param([uri]$Uri, $Method, $MaximumRedirection, [switch]$SkipHttpErrorCheck)
+                $f = $script:fixture
+                $s = $f.window.scope
+                $id = $Uri.AbsolutePath
+                $f.calls.Add($id)
+                if ($Uri.Host -ne 'management.azure.com' -or $Method -ne 'GET' -or $MaximumRedirection -ne 0 -or
+                    -not $id.StartsWith("/subscriptions/$($s.subscription)/")) { throw 'Unexpected provider call.' }
+                $statusCode = 200
+                $headers = @{}
+                $body = @{value=@()}
+                $generation = $f.values['VERIFIED_ID_PROVISIONING_GENERATION']
+                if ($id -in $s.site,$s.vault,$s.group) {
+                    $kind = if ($id -eq $s.site) { 'site' } elseif ($id -eq $s.vault) { 'vault' } else { 'group' }
+                    if (-not $f.provisioned -and $kind -notin $f.reused) {
+                        $statusCode = 404
+                        $code = if ($kind -eq 'group') { 'ResourceGroupNotFound' } else { 'ResourceNotFound' }
+                        $body = @{error=@{code=$code; target=$id}}
+                    } else {
+                        $body = @{
+                            type=@{group='Microsoft.Resources/resourceGroups';site='Microsoft.Web/staticSites';vault='Microsoft.KeyVault/vaults'}[$kind]
+                            id=$id; name=$id.Split('/')[-1]
+                            properties=@{tenantId=$s.tenant; defaultHostname='sample.azurestaticapps.net'}
+                            tags=@{'azd-env-name'='test';solution='azd-verified-id'}
+                            systemData=@{createdAt=$f.createdAt}
+                        }
+                        if ($kind -notin $f.reused) { $body.tags['vid-generation'] = $generation }
+                    }
+                } elseif ($id -eq "$($s.group)/resources") {
+                    $body.value = @(@{id=$s.site},@{id=$s.vault},@{id=$f.unrelated})
+                } elseif ($id -like '*/deployments/*/operations') {
+                    $target = if ($id -like '*/vid-site-*') { $s.site } else { $s.vault }
+                    $body.value = @(@{id="$id/1"; properties=@{
+                        targetResource=@{id=$target};provisioningOperation='Create';provisioningState='Succeeded'
+                        statusCode=$f.statusCode; timestamp=$f.createdAt
+                    }})
+                } elseif ($id -like '*/deployments/*') {
+                    $body = @{id=$id;properties=@{provisioningState='Succeeded';correlationId=$f.correlation}}
+                }
+                if ($id -eq $f.breakAt) {
+                    switch ($f.fault) {
+                        'denied' { $statusCode = 403 }
+                        'transport' { throw 'Unreachable' }
+                        'wrong target' { $body.error.target = $s.group }
+                        'parent missing' { $body.error.code = 'ResourceGroupNotFound' }
+                        'generation' { $body.tags['vid-generation'] = [guid]::NewGuid().ToString() }
+                        'replaced' { $body.systemData.createdAt = '2001-01-01T00:00:00Z' }
+                        'duplicate' { $body.value += $body.value[0] }
+                        'count' { $body.count = 9 }
+                        'wrong read' { $Uri = [uri]'https://management.azure.com/subscriptions/other' }
+                        'partial' { $body.nextLink = 'https://foreign.invalid/' }
+                        'header' { $headers.Link = 'next' }
+                        'foreign' { $body.value += @{id='/subscriptions/foreign/providers/other'} }
+                        'missing' { $body.value = @() }
+                        'dependency' { $body.value = @(@{id="$id/child"}) }
+                        'route' { $body.properties.repositoryUrl = 'https://example.test' }
+                    }
+                }
+                return @{
+                    StatusCode=$statusCode; Content=($body | ConvertTo-Json -Depth 10 -Compress); Headers=$headers
+                    BaseResponse=@{RequestMessage=[Net.Http.HttpRequestMessage]::new('GET',$Uri)}
+                }
+            }
+        } $f
+    }
+    AfterEach {
+        foreach ($envKey in [Environment]::GetEnvironmentVariables().Keys) {
+            if ($envKey -match '^(VERIFIED_ID_|AZURE_)' -and -not $prior.ContainsKey($envKey)) {
+                [Environment]::SetEnvironmentVariable($envKey,$null)
+            }
+        }
+        foreach ($key in $prior.Keys) { [Environment]::SetEnvironmentVariable($key,$prior[$key]) }
+        $global:LASTEXITCODE = $priorExit
+    }
+
+    It 'plans the two new children after independent creation and scoped complete readback' {
+        Complete-Fixture
+        $env:VERIFIED_ID_DOMAIN = 'ambient.example.test'
+        $plan = Read-Plan
+        $env:VERIFIED_ID_DOMAIN | Should -Be 'ambient.example.test'
+        $plan.authorized | Should -BeFalse
+        $plan.eligibleIds | Should -Be @($site,$vault)
+        $plan.exclusions.id | Should -Be @($group,$other)
+        $f.calls[0..2] | Should -Be @('azd env get-values','account','subscription')
+        $f.calls[-1] | Should -Be 'authorities'
+        $f.calls | Should -Not -Contain 'azd env set'
+        $f.calls | Should -Contain "$site/customDomains"
+        $f.calls | Should -Contain "$vault/privateEndpointConnections"
+        ($plan | ConvertTo-Json -Depth 8) | Should -Not -Match 'synthetic|Bearer|AccessToken'
+    }
+
+    It 'never offers a newly observed group, including through the JSON entry point' {
+        $f.reused = @()
+        Complete-Fixture
+        $f.intent.resources.group | Should -Be 'NewCandidate'
+        $f.custody | ConvertTo-Json -Depth 8 | Set-Content $f.custodyPath
+        $result = & {
+            function Import-Module {}
+            & "$PSScriptRoot/../scripts/Get-VerifiedIdCleanupPlan.ps1" -ArmAccessToken $arm -AdminAccessToken $admin -CustodyPath $f.custodyPath
+        } | ConvertFrom-Json
+        $result.authorized | Should -BeFalse
+        $result.eligibleIds | Should -Be @($site,$vault)
+        $result.exclusions.id | Should -Contain $group
+        $f.calls[0] | Should -Be 'azd env get-values'
+    }
+
+    It 'allows only a new site with a reused group, vault and unrelated DNS' {
+        $f.reused = @('group','vault')
+        Complete-Fixture
+        $f.intent.resources.vault | Should -Be 'Reused'
+        $f.values.VERIFIED_ID_VAULT_GENERATION | Should -BeNullOrEmpty
+        $f.values.VERIFIED_ID_SITE_GENERATION | Should -Be $f.intent.generation
+        $plan = Read-Plan
+        $plan.eligibleIds | Should -Be @($site)
+        $plan.exclusions.id | Should -Be @($group,$vault,$other)
+        $f.calls -like '*/deployments/vid-vault-*' | Should -BeNullOrEmpty
+        $f.custody.noSharedDependencies = $false
+        { Read-Plan } | Should -Throw '*noSharedDependencies*'
+    }
+
+    It 'retains both reused children regardless of tags or rediscovery flags' {
+        $f.reused = @('group','site','vault')
+        Complete-Fixture
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'false'
+        $f.values.VERIFIED_ID_KEY_VAULT_EXISTS = 'false'
+        $plan = Read-Plan
+        $plan.eligibleIds.Count | Should -Be 0
+        $plan.exclusions.id | Should -Be @($group,$site,$vault,$other)
+    }
+
+    It 'rejects a journal with conflicting recorded absence and a misleading generation' {
+        Complete-Fixture
+        $f.intent.initialReads.site.status = 200
+        $f.intent | ConvertTo-Json -Depth 8 | Set-Content "$($f.path)/intent.json"
+        { Read-Plan } | Should -Throw '*Conflicting initial*'
+        $f.calls | Should -Be @('azd env get-values')
+    }
+
+    It 'preserves generation and prior evidence when the initializer later sees both resources' {
+        Complete-Fixture
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'true'
+        $f.values.VERIFIED_ID_KEY_VAULT_EXISTS = 'true'
+        $hash = (Get-FileHash "$($f.path)/intent.json").Hash
+        Register-VidProvisioningAttempt
+        (Read-Plan).generation | Should -Be $f.intent.generation
+        (Get-FileHash "$($f.path)/intent.json").Hash | Should -Be $hash
+        { Save-VidProvisioningEvidence Before -ArmAccessToken $arm -WindowPath $f.windowPath } | Should -Throw
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'false'
+        { Register-VidProvisioningAttempt } | Should -Throw '*discovery*'
+    }
+
+    It 'blocks a pre-existing site discovered after the initial absent read' {
+        Start-Fixture
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'true'
+        { Register-VidProvisioningAttempt } | Should -Throw '*discovery*'
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
+    It 'keeps a non-replayable unresolved record after <fault> on initial read' -ForEach @(
+        @{fault='denied'}, @{fault='transport'}, @{fault='wrong target'}, @{fault='parent missing'}, @{fault='header'}
+    ) {
+        $f.breakAt = $site
+        $f.fault = $fault
+        { Start-Fixture } | Should -Throw '*Unknown initial*'
+        (Get-Content "$($f.path)/intent.json" -Raw | ConvertFrom-Json).resources.site | Should -Be 'Unknown'
+        $f.calls | Should -Not -Contain 'azd env set'
+        $f.breakAt = ''
+        { Start-Fixture } | Should -Throw '*existing provenance*'
+    }
+
+    It 'requires an exclusive window and cannot import completed legacy history as new' {
+        $f.window.exclusive = 'true'
+        { Start-Fixture } | Should -Throw '*exclusive*'
+        $f.window.exclusive = $true
+        $f.values.VERIFIED_ID_PROVISIONING_STATUS = 'InfrastructureOnly'
+        { Start-Fixture } | Should -Throw '*history*'
+        $f.calls | Should -Not -Contain $site
+    }
+
+    It 'refuses generic success instead of Created and never infers completion' {
+        Start-Fixture
+        Set-FixtureOutputs
+        $f.statusCode = 'OK'
+        { Save-VidProvisioningEvidence After -ArmAccessToken $arm } | Should -Throw '*creation status*'
+        $f.calls.Clear()
+        { Get-VidCleanupPlan } | Should -Throw '*unresolved*'
+        $f.calls | Should -Be @('azd env get-values')
+    }
+
+    It 'refuses <field> during local import before subscription or authority reads' -ForEach @(
+        @{field='AUTHORITY_CREATE_PENDING'; value='pending'}
+        @{field='AUTHORITY_ID'; value='recorded'}
+        @{field='RESET_TENANT_ON_DOWN'; value='true'}
+        @{field='RESET_TENANT_ON_DOWN'; value='unknown'}
+        @{field='MY_ACCOUNT_STATUS'; value='Enabled'}
+        @{field='PROVISIONING_STATUS'; value='Failed'}
+        @{field='SKIP_TENANT_BOOTSTRAP'; value='false'}
+        @{field='EMPLOYEE_CONTRACT_ID'; value='recorded'}
+        @{field='STATIC_WEB_APP_ID'; value='foreign'}
+        @{field='ENVIRONMENT_INSTANCE'; value='different-instance'}
+        @{field='SITE_GENERATION'; value='old'}
+    ) {
+        Complete-Fixture
+        $env:VERIFIED_ID_DOMAIN = 'unrelated.test'
+        $f.values["VERIFIED_ID_$field"] = $value
+        { Read-Plan } | Should -Throw
+        $f.calls | Should -Be @('azd env get-values')
+        $f.values["VERIFIED_ID_$field"] | Should -Be $value
+        $env:VERIFIED_ID_DOMAIN | Should -Be 'unrelated.test'
+    }
+
+    It 'refuses legacy outputs without a journal and ignores ambient generation' {
+        Complete-Fixture
+        $f.path = "$TestDrive/missing"
+        { Read-Plan } | Should -Throw '*Missing provenance*'
+        $f.values.Remove('VERIFIED_ID_PROVISIONING_GENERATION')
+        $f.path = "$TestDrive/absent"
+        $f.values.Remove('AZURE_SUBSCRIPTION_ID')
+        $env:AZURE_SUBSCRIPTION_ID = $sub
+        { Read-Plan } | Should -Throw '*AZURE_SUBSCRIPTION_ID*'
+        $f.calls | Should -Not -Contain 'account'
+    }
+
+    It 'refuses a fresh ARM subscription with conflicting <key>' -ForEach @(
+        @{key='tenantId'}, @{key='subscriptionId'}, @{key='state'}
+    ) {
+        Complete-Fixture
+        $f.subscription[$key] = 'different'
+        { Read-Plan } | Should -Throw '*ARM*'
+        $f.calls | Should -Be @('azd env get-values','account','subscription')
+    }
+
+    It 'blocks <fault> at <path> without emitting any partial plan' -ForEach @(
+        @{fault='partial'; path='group/resources'}
+        @{fault='count'; path='group/resources'}
+        @{fault='duplicate'; path='group/resources'}
+        @{fault='wrong read'; path='site'}
+        @{fault='foreign'; path='group/resources'}
+        @{fault='missing'; path='group/resources'}
+        @{fault='dependency'; path='site/customDomains'}
+        @{fault='dependency'; path='site/linkedBackends'}
+        @{fault='dependency'; path='vault/privateEndpointConnections'}
+        @{fault='dependency'; path='vault/keys'}
+        @{fault='dependency'; path='group/providers/Microsoft.Authorization/locks'}
+        @{fault='denied'; path='vault'}
+        @{fault='header'; path='site/privateEndpointConnections'}
+        @{fault='partial'; path='vault/keys'}
+        @{fault='route'; path='site'}
+        @{fault='generation'; path='site'}
+        @{fault='replaced'; path='vault'}
+    ) {
+        Complete-Fixture
+        $pair = $path -split '/',2
+        $f.breakAt = $scope[$pair[0]]
+        if ($pair.Count -eq 2) { $f.breakAt += '/' + $pair[1] }
+        $f.fault = $fault
+        $output = [Collections.Generic.List[object]]::new()
+        { Read-Plan | ForEach-Object { $output.Add($_) } } | Should -Throw
+        $output.Count | Should -Be 0
+        $f.calls | Should -Contain $f.breakAt
+        $f.calls | Should -Not -Contain 'authorities'
+    }
+
+    It 'rejects a partial deployment operations page before recording ownership' {
+        Start-Fixture
+        Set-FixtureOutputs
+        $f.breakAt = "$($f.intent.initialReads.site.deploymentId)/operations"
+        $f.fault = 'partial'
+        { Save-VidProvisioningEvidence After -ArmAccessToken $arm } | Should -Throw '*ARM GET*'
+        Test-Path "$($f.path)/completion.json" | Should -BeFalse
+    }
+
+    It 'requires the historical creation correlation even for an identical resource ID and tag' {
+        Complete-Fixture
+        $f.correlation = [guid]::NewGuid().ToString()
+        { Read-Plan } | Should -Throw '*correlationId*'
+    }
+
+    It 'requires fresh independent custody, including <key>' -ForEach @(
+        @{key='exclusiveEndpointCustody'; value='true'}
+        @{key='noExternalConsumers'; value=$false}
+        @{key='noVaultConsumers'; value=$false}
+        @{key='noExternalRoutes'; value=$false}
+        @{key='end'; value=1}
+        @{key='generation'; value='another-generation'}
+    ) {
+        Complete-Fixture
+        $f.custody[$key] = $value
+        { Read-Plan } | Should -Throw
+        $f.calls | Should -Be @('azd env get-values')
+    }
+
+    It 'refuses missing or mismatched delegated context before contact' {
+        Complete-Fixture
+        foreach ($admin in @($null, (New-ReadToken 'wrong' $operator 'full_access'),
+            (New-ReadToken '6a8b4b39-c021-437c-b060-5a14a3fd65f3' $tenant 'full_access'),
+            (New-ReadToken '6a8b4b39-c021-437c-b060-5a14a3fd65f3' $operator 'other'))) {
+            { Read-Plan } | Should -Throw '*delegated*'
+        }
+        $f.calls | Should -Not -Contain 'account'
+    }
+
+    It 'accepts a complete unrelated inventory without returning authority data' {
+        Complete-Fixture
+        $f.authorities.value = @(@{
+            id='unrelated'; didModel=@{did='did:web:external.test';linkedDomainUrls=@('https://external.test/')}
+            keyVaultMetadata=@{subscriptionId=$sub;resourceGroup='other';resourceName='other-vault'}
+        })
+        $plan = Read-Plan
+        $plan.eligibleIds.Count | Should -Be 2
+        ($plan | ConvertTo-Json -Depth 8) | Should -Not -Match 'external.test|other-vault'
+    }
+    It 'checks every authority and refuses <scenario>' -ForEach @(
+        @{scenario='foreign authority on vault'}
+        @{scenario='mapped DID'}
+        @{scenario='linked site'}
+        @{scenario='linked domain'}
+        @{scenario='missing vault metadata'}
+        @{scenario='missing link metadata'}
+        @{scenario='continuation'}
+        @{scenario='denied'}
+    ) {
+        Complete-Fixture
+        $first = @{id='unrelated'; didModel=@{did='did:web:other.example.test';linkedDomainUrls=@('https://other.example.test')};
+            keyVaultMetadata=@{subscriptionId=$sub;resourceGroup='external';resourceName='external-vault'}}
+        $last = @{id='another'; didModel=@{did='did:web:another.example.test';linkedDomainUrls=@('https://another.example.test')};
+            keyVaultMetadata=@{subscriptionId=$sub;resourceGroup='another';resourceName='another-vault'}}
+        $f.authorities.value = @($first,$last)
+        switch ($scenario) {
+            'foreign authority on vault' { $last.keyVaultMetadata = @{subscriptionId=$sub;resourceGroup='rg';resourceName='vault'} }
+            'mapped DID' { $last.didModel.did = 'did:web:did.example.test' }
+            'linked site' { $last.didModel.linkedDomainUrls += 'https://sample.azurestaticapps.net/' }
+            'linked domain' { $last.didModel.linkedDomainUrls += 'https://did.example.test' }
+            'missing vault metadata' { $last.Remove('keyVaultMetadata') }
+            'missing link metadata' { $last.didModel.Remove('linkedDomainUrls') }
+            'continuation' { $f.authorities.nextLink = 'https://foreign.invalid' }
+            'denied' { $f.denyAdmin = $true }
+        }
+        { Read-Plan } | Should -Throw
+        $f.calls[-1] | Should -Be 'authorities'
+        @($f.calls -eq 'authorities').Count | Should -Be 1
+    }
+}
+
+AfterAll {
+    & $environmentModule { Remove-Item Function:script:az, Function:script:azd; Remove-Variable fixture -Scope Script }
+    & $status { Remove-Item Function:script:Invoke-RestMethod; Remove-Variable fixture -Scope Script }
+    Remove-Module VidCleanup
+}

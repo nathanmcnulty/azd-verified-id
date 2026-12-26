@@ -133,6 +133,8 @@ The template verifies the existing authority and credential instead of replacing
 
 **The template blocks every `azd down`, including infrastructure-only deployments.** The hook cannot verify exclusive ownership of the deletion scope or rule out an active authority, signing keys or DNS dependencies. The legacy `VERIFIED_ID_RESET_TENANT_ON_DOWN` option and hostname confirmations cannot authorize removal.
 
+New infrastructure-only environments can opt in to [prospective ownership records and read-only cleanup planning](docs/cleanup-plan.md) before provisioning. A plan does not authorize removal.
+
 Keep the vault, DID site, DNS records and environment state intact. Use [read-only setup status](docs/read-only-setup-status.md) for observations and arrange a separate ownership and dependency review. [Removal and tenant reset](docs/advanced-configuration.md#removal-and-tenant-reset) explains the limited recovery path for recorded temporary admin objects.
 
 ## More Information
