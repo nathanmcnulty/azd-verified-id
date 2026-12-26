@@ -1,28 +1,8 @@
 #requires -Version 7.6
 Set-StrictMode -Version Latest
 
-function ConvertFrom-VidStatusJwt {
-    param([Parameter(Mandatory)][string]$Value)
-    $parts = $Value.Split('.')
-    if ($parts.Count -ne 3 -or $parts[1].Length -gt 65536) { throw 'Invalid compact token.' }
-    $part = $parts[1].Replace('-', '+').Replace('_', '/')
-    $part = $part.PadRight($part.Length + ((4 - $part.Length % 4) % 4), '=')
-    $json = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($part))
-    $options = [System.Text.Json.JsonDocumentOptions]::new()
-    $options.AllowDuplicateProperties = $false
-    $document = [System.Text.Json.JsonDocument]::Parse($json, $options)
-    try {
-        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw 'Invalid token payload.' }
-        $json | ConvertFrom-Json -AsHashtable -NoEnumerate
-    } finally { $document.Dispose() }
-}
-
-function Test-VidStatusTokenTime {
-    param($Expires, $NotBefore, [long]$Now)
-    return ($Expires -is [long] -or $Expires -is [int]) -and
-        ($NotBefore -is [long] -or $NotBefore -is [int]) -and
-        $Expires -gt $Now -and $NotBefore -le $Now
-}
+. (Join-Path $PSScriptRoot 'DomainLinkClaims.ps1')
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
 
 function Test-VidStatusHost {
     param([string]$Hostname)
@@ -36,7 +16,12 @@ function Invoke-VidStatusGet {
     if ($Uri.Scheme -ne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or $Uri.Query -or $Uri.Fragment) { throw 'Invalid status request boundary.' }
     if ($AdminAccessToken) {
         if ($Uri.Host -cne 'verifiedid.did.msidentity.com' -or $Uri.AbsolutePath -notmatch '^/v1\.0/verifiableCredentials/(authorities(?:/[a-zA-Z0-9-]+/contracts(?:/[a-zA-Z0-9-]+)?)?|organizationSettings/myAccount)$') { throw 'Invalid admin status route.' }
-        Invoke-RestMethod -Method Get -Uri $Uri -Authentication Bearer -Token $AdminAccessToken -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
+        $parameters = @{
+            Method = 'Get'; Uri = $Uri; Authentication = 'Bearer'; Token = $AdminAccessToken
+            MaximumRedirection = 0; TimeoutSec = 30; ErrorAction = 'Stop'
+        }
+        if ($Uri.AbsolutePath -match '/(authorities|contracts)$') { return Invoke-InventoryGet -Parameters $parameters }
+        Invoke-RestMethod @parameters
     } else {
         if (-not (Test-VidStatusHost $PublicHostname) -or $Uri.Host -cne $PublicHostname.ToLowerInvariant() -or $Uri.AbsolutePath -notin @('/.well-known/did.json', '/.well-known/did-configuration.json')) { throw 'Invalid public status route.' }
         Invoke-RestMethod -Method Get -Uri $Uri -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
@@ -75,6 +60,7 @@ function Get-VerifiedIdSetupStatus {
     if ($contextValid) {
         $Hostname = $Hostname.ToLowerInvariant()
         $did = "did:web:$Hostname"
+        $origin = "https://$Hostname"
         try {
             $aliases = @(Get-VidStatusCname $Hostname)
             if ($StaticWebAppHostname.ToLowerInvariant() -in $aliases) { Add-Gate 'dns' 'Ready' 'The observed CNAME targets the selected Static Web App.' }
@@ -87,39 +73,7 @@ function Get-VerifiedIdSetupStatus {
         } catch { Add-Gate 'did-document' 'Pending' 'The expected HTTPS DID document is unavailable or malformed; check domain binding and public publication.' }
         try {
             $doc = Invoke-VidStatusGet -Uri "https://$Hostname/.well-known/did-configuration.json" -PublicHostname $Hostname
-            $contexts = @($doc.'@context')
-            # Entra generates the legacy context documented by its admin API.
-            $supportedContext = $contexts.Where({
-                $_ -is [string] -and (
-                    [string]::Equals($_, 'https://identity.foundation/.well-known/did-configuration/v1', [StringComparison]::Ordinal) -or
-                    [string]::Equals($_, 'https://identity.foundation/.well-known/contexts/did-configuration-v0.0.jsonld', [StringComparison]::Ordinal))
-            }, 'First').Count -gt 0
-            # Accept only the selected HTTPS origin, with its optional root slash.
-            $origin = "https://$Hostname"
-            $matching = $false
-            foreach ($credential in @($doc.linked_dids)) {
-                if ($credential -isnot [string]) { continue }
-                try {
-                    $claims = ConvertFrom-VidStatusJwt $credential
-                    if ($claims.vc -isnot [System.Collections.IDictionary]) { continue }
-                    $subject = $claims.vc.credentialSubject
-                    if ($subject -isnot [System.Collections.IDictionary]) { continue }
-                    if ($claims.iss -is [string] -and [string]::Equals($claims.iss, $did, [StringComparison]::Ordinal) -and
-                        $claims.sub -is [string] -and [string]::Equals($claims.sub, $did, [StringComparison]::Ordinal) -and
-                        $subject.id -is [string] -and [string]::Equals($subject.id, $did, [StringComparison]::Ordinal) -and
-                        $subject.origin -is [string] -and (
-                            [string]::Equals($subject.origin, $origin, [StringComparison]::OrdinalIgnoreCase) -or
-                            [string]::Equals($subject.origin, "$origin/", [StringComparison]::OrdinalIgnoreCase)) -and
-                        @($claims.vc.type).Where({
-                            $_ -is [string] -and [string]::Equals($_, 'DomainLinkageCredential', [StringComparison]::Ordinal)
-                        }, 'First').Count -gt 0 -and
-                        (Test-VidStatusTokenTime $claims.exp $claims.nbf $nowSeconds)) {
-                        $matching = $true
-                        break
-                    }
-                } catch { }
-            }
-            if ($supportedContext -and $matching) { Add-Gate 'domain-link-document' 'Observed' 'Matching current Domain Linkage JWT claims observed without signature verification; only fresh service verification below establishes service readiness.' }
+            if (Test-DomainLinkClaims -Document $doc -Did $did -Origin $origin -NowSeconds $nowSeconds) { Add-Gate 'domain-link-document' 'Observed' 'Matching current Domain Linkage JWT claims observed without signature verification; only fresh service verification below establishes service readiness.' }
             else { Add-Gate 'domain-link-document' 'Pending' 'Publish a current matching Domain Linkage credential; unsupported proof formats require independent verification.' }
         } catch { Add-Gate 'domain-link-document' 'Pending' 'The public domain-link document is unavailable or malformed; publish it through the separately authorized workflow.' }
     } else {
@@ -143,7 +97,7 @@ function Get-VerifiedIdSetupStatus {
     if ($tokenValid) {
         try {
             $response = Invoke-VidStatusGet -Uri 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities' -AdminAccessToken $AdminAccessToken
-            $all = if ($response -is [array]) { $response } else { $response.value }
+            $all = @(Get-CompleteInventory -Response $response -Kind Authority)
             $candidates = @($all | Where-Object {
                 $_.didModel.did -is [string] -and [string]::Equals($_.didModel.did, $did, [StringComparison]::Ordinal) -and
                     @($_.didModel.linkedDomainUrls).Where({
@@ -171,7 +125,7 @@ function Get-VerifiedIdSetupStatus {
             $path = "/v1.0/verifiableCredentials/authorities/$($authority.id)/contracts"
             if ($ContractId) { $path += "/$ContractId" }
             $response = Invoke-VidStatusGet -Uri "https://verifiedid.did.msidentity.com$path" -AdminAccessToken $AdminAccessToken
-            $all = if ($ContractId) { @($response) } elseif ($response -is [array]) { $response } else { $response.value }
+            $all = @(if ($ContractId) { $response } else { Get-CompleteInventory -Response $response -Kind Contract })
             $candidates = @($all | Where-Object {
                 # Get-contract can omit authorityId. A present binding must
                 # agree with the selected authority, including list responses.
