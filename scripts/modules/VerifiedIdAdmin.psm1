@@ -383,6 +383,7 @@ function Initialize-VidTenant {
     )
 
     Assert-VidNoPendingAuthorityCreate
+    $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId -TenantId $TenantId
     $origin = "https://$Hostname/"
     $authorities = @(Get-VidAuthorities -AccessToken $AccessToken)
     $authority = Find-VidAuthority -Authorities $authorities -Hostname $Hostname -AuthorityId $PersistedAuthorityId

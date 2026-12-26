@@ -139,6 +139,54 @@ Describe 'Selected Azure target and delegated discovery' {
         $global:LASTEXITCODE = $priorExit
     }
 
+    Context 'Exported tenant initializer' {
+        BeforeEach {
+            $target = @{
+                TenantId = $tenant; SubscriptionId = $sub; ResourceGroupName = 'rg'
+                VaultName = 'vault'; Hostname = 'did.example.test'; DisplayName = 'Fixture'; AccessToken = 'fixture'
+            }
+            Mock Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin {
+                $f.calls.Add("$Method $Path")
+                if ($Method -eq 'GET' -and $Path -eq '/v1.0/verifiableCredentials/authorities') {
+                    return [pscustomobject]@{ value = @() }
+                }
+                if ($Method -eq 'POST' -and $Path -eq '/v1.0/verifiableCredentials/onboard') {
+                    throw 'Fixture reached onboarding'
+                }
+                throw 'Unexpected Admin API request'
+            }
+        }
+        It 'refuses mismatched <field> before any CLI or API call' -ForEach @(
+            @{ field = 'SubscriptionId' }, @{ field = 'TenantId' }
+        ) {
+            $target[$field] = $other
+            $failure = { Initialize-VidTenant @target } | Should -Throw -PassThru
+            ($f.calls -join ',') | Should -Be ''
+            Should -Invoke Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin -Exactly -Times 0
+            $f.writes.Count | Should -Be 0
+            $failure.Exception.Message | Should -BeLike '*operation target differs*'
+        }
+        It 'gives pending intent precedence over a mismatched target' {
+            $env:VERIFIED_ID_AUTHORITY_CREATE_PENDING = 'did:web:did.example.test'
+            $target.TenantId = $other
+            { Initialize-VidTenant @target } | Should -Throw '*Reconcile the pending authority create*'
+            $f.calls.Count | Should -Be 0
+            $f.writes.Count | Should -Be 0
+            $env:VERIFIED_ID_AUTHORITY_CREATE_PENDING | Should -Be 'did:web:did.example.test'
+        }
+        It 'rejects a disabled ARM subscription before inventory even when both IDs match' {
+            $f.arm.state = 'Disabled'
+            { Initialize-VidTenant @target } | Should -Throw '*ARM subscription state must be Enabled*'
+            ($f.calls -join ',') | Should -Be 'account,arm'
+            $f.writes.Count | Should -Be 0
+        }
+        It 'verifies a matching target before one inventory read and one onboarding request' {
+            { Initialize-VidTenant @target } | Should -Throw '*Fixture reached onboarding*'
+            ($f.calls -join ',') | Should -Be 'account,arm,GET /v1.0/verifiableCredentials/authorities,POST /v1.0/verifiableCredentials/onboard'
+            $f.writes.Count | Should -Be 0
+        }
+    }
+
     It 'uses selected A with ambient <ambient> and delegated read access only' -ForEach @(
         @{ ambient = 'A' }, @{ ambient = 'B' }
     ) {

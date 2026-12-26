@@ -87,6 +87,9 @@ Describe 'Authority creation and reconciliation' {
             keyVaultMetadata = @{ subscriptionId = 'sub'; resourceGroup = 'rg'; resourceName = 'vault' }
         }
         $state = @{ reads = 0; creates = 0; visible = 3; lost = $false; values = @{}; inventory = @($candidate) }
+        Mock Get-VidVerifiedSubscription -ModuleName VerifiedIdAdmin {
+            if ($SubscriptionId -ne 'sub' -or $TenantId -ne 'tenant') { throw 'Unexpected inventory fixture target' }
+        }
         Mock Start-Sleep -ModuleName VerifiedIdAdmin {}
         Mock Set-VidServicePolicies -ModuleName VerifiedIdAdmin {}
         Mock Set-VidEnvironmentValue -ModuleName VerifiedIdAdmin { $state.values[$Name] = $Value }
