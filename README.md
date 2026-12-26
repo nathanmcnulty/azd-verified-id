@@ -106,6 +106,8 @@ For read-only observations, use [setup status](docs/read-only-setup-status.md) w
 ./scripts/Get-VerifiedIdSetupStatus.ps1
 ```
 
+If `VERIFIED_ID_AUTHORITY_CREATE_PENDING` is set, stop before retrying or tearing down. The hook records the intended DID before the single create request. An interrupted request can succeed before the authority appears in inventory. A matching DID alone cannot prove ownership. Keep the marker until an authorized operator reconciles the exact authority ID, domain, vault and signing material or establishes that creation failed. Preserve the verified ID before clearing the marker for an approved resume.
+
 For a separately authorized mutating deployment resume, use:
 
 ```powershell

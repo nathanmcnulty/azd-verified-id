@@ -2,6 +2,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'DomainLinkClaims.ps1')
+
 $script:StaticWebAppApiVersion = '2024-11-01'
 
 function Get-VidStaticSitesClientPlatform {
@@ -221,9 +223,16 @@ function Test-VidHttpsJsonDocument {
     try {
         $response = Invoke-WebRequest -Uri $Uri -Method GET -MaximumRedirection 0 -ErrorAction Stop
         if ([int]$response.StatusCode -ne 200) { return $false }
-        $document = $response.Content | ConvertFrom-Json -Depth 50
-        if ($Kind -eq 'did') { return $document.id -eq $ExpectedDid }
-        return @($document.linked_dids).Count -gt 0
+        $document = $response.Content | ConvertFrom-Json -Depth 50 -NoEnumerate
+        if ($document -isnot [pscustomobject]) { return $false }
+        if ($Kind -eq 'did') {
+            return $document.id -is [string] -and [string]::Equals($document.id, $ExpectedDid, [StringComparison]::Ordinal)
+        }
+        $location = [uri]$Uri
+        if ($location.Scheme -ne 'https' -or -not $location.IsDefaultPort -or $location.UserInfo -or
+            -not [string]::Equals("did:web:$($location.Host)", $ExpectedDid, [StringComparison]::Ordinal)) { return $false }
+        $origin = "https://$($location.Host)"
+        return Test-DomainLinkClaims -Document $document -Did $ExpectedDid -Origin $origin -NowSeconds ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
     } catch {
         return $false
     }

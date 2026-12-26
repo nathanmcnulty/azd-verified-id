@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'VerifiedId.psm1') -Force -DisableNameChecking
 
 Import-VidAzdEnvironment
+Assert-VidNoPendingAuthorityCreate
 Initialize-VidEnvironmentDefaults
 $did = Get-VidEnvironmentValue -Name 'VERIFIED_ID_DID' -Default '(unknown DID)'
 Write-Warning "Deleting this environment removes the public DID documents and signing Key Vault for $did."

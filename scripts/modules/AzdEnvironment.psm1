@@ -83,12 +83,12 @@ function Initialize-VidEnvironmentDefaults {
     if ($LASTEXITCODE -ne 0) {
         throw "Unable to discover the tenant organization and verified domains from Microsoft Graph. $($organizationJson -join ' ')"
     }
-    $organization = @((($organizationJson | ConvertFrom-Json).value))[0]
+    $organization = ($organizationJson | ConvertFrom-Json).value | Select-Object -First 1
     if ($null -eq $organization) { throw 'Microsoft Graph did not return the tenant organization.' }
     $verifiedDomains = @($organization.verifiedDomains)
-    $primaryDomain = @($verifiedDomains | Where-Object { $_.isDefault -and -not $_.isInitial })[0]
-    if ($null -eq $primaryDomain) { $primaryDomain = @($verifiedDomains | Where-Object { -not $_.isInitial })[0] }
-    if ($null -eq $primaryDomain) { $primaryDomain = @($verifiedDomains | Where-Object { $_.isDefault })[0] }
+    $primaryDomain = $verifiedDomains | Where-Object { $_.isDefault -and -not $_.isInitial } | Select-Object -First 1
+    if ($null -eq $primaryDomain) { $primaryDomain = $verifiedDomains | Where-Object { -not $_.isInitial } | Select-Object -First 1 }
+    if ($null -eq $primaryDomain) { $primaryDomain = $verifiedDomains | Where-Object { $_.isDefault } | Select-Object -First 1 }
     if ($null -eq $primaryDomain -or [string]::IsNullOrWhiteSpace($primaryDomain.name)) {
         throw 'The tenant does not expose a verified primary domain for the did:web default.'
     }
