@@ -21,9 +21,11 @@ This step writes a local intent under `.azure/<environment>/verified-id-provenan
 
 Before capture reads the selection once, then uses the exact environment name with `--environment` for all staging reads and writes. It checks scope, holds and previously staged values before each write, writes the provisioning generation last and verifies all four values before reporting success. Changing the azd default cannot redirect a write. Keep exclusive control of the named environment throughout capture. The CLI can create a missing environment on write, and the read and write are separate operations. If a check or write fails, preserve the journal and any partial values for review. The command never retries against the default.
 
+Only after all four setters succeed, the final named read confirms every value and the window checks pass does Before publish `staging.json`. This create-once receipt records the selected scope, instance, generation, window ID, verification time and SHA-256 of the exact `intent.json` bytes. The hash detects a mismatch under trusted custody. Anyone who can replace the journal could replace both files. See [interrupted staging](#interrupted-staging) if Before fails or its outcome is uncertain.
+
 The journal directory and receipts are private at creation. Unix uses directory mode `0700` and file mode `0600`, subject to tighter process restrictions. Windows uses a protected directory ACL with an inheritable rule for the current user. Each write requires a private journal directory and a new file. Evidence capture restores the caller’s process variables on exit.
 
-3. During a separately approved provisioning run, preprovision checks the selected scope, window and refreshed discovery against the saved intent and records the attempt. Only markers from the selected azd environment opt in. The hook compares the selected environment, tenant, subscription, markers and provisioning status across discovery. A change blocks registration. The same refreshed snapshot determines whether this is the first attempt or a repeat. Bicep uses generation-specific nested deployment names and tags only on new candidate branches. The group never receives a generation tag. An intervening creator cannot be excluded by tags or by a generic PUT. Exclusive custody is essential. The evidence commands never initiate provisioning.
+3. During a separately approved provisioning run, preprovision requires the matching staging receipt, checks the selected scope, window and refreshed discovery against the saved intent and records the attempt. Only markers from the selected azd environment opt in. The hook compares the selected environment, tenant, subscription, markers and provisioning status across discovery. A change blocks registration. The same refreshed snapshot determines whether this is the first attempt or a repeat. Bicep uses generation-specific nested deployment names and tags only on new candidate branches. The group never receives a generation tag. An intervening creator cannot be excluded by tags or by a generic PUT. Exclusive custody is essential. The evidence commands never initiate provisioning.
 4. After successful infrastructure-only provisioning, while the original window is still active, capture the outcome.
 
 ```powershell
@@ -31,6 +33,14 @@ The journal directory and receipts are private at creation. Unix uses directory 
 ```
 
 Completion requires the generation-specific deployment, successful provider `Create` operation with status `Created`, exact target, correlation and operation IDs, and provider creation time within the window. The journal stores selected fields only. An incomplete attempt stays unresolved. Reruns cannot replace the initial classification or re-create a missing child under the old generation.
+
+## Interrupted staging
+
+Stop provisioning if Before throws, loses its response or leaves conflicting evidence. Even a failed final setter can persist its value. Reselecting the environment and seeing all four markers cannot establish that verification finished.
+
+1. Preserve the original named environment, all markers and the complete private journal, including any `staging.pending` file. Keep the original window evidence and failure details private. Do not rerun Before, reset the generation, clear holds, edit receipts or promote a pending file.
+2. Ask the custodian to compare the original intent, exact selected scope, window, named environment values and any staging, attempt or completion receipts. Independently determine whether provisioning began. Keep all resources and existing pending markers intact during review.
+3. A missing, incomplete or mismatched staging receipt blocks registration, repeat validation, completion and planning for this generation. This includes older journals without the receipt. There is no automatic recovery or backfill. Resume only after separate review and approval with intact verified evidence. If that evidence cannot be established, keep the generation on hold. Any fresh deployment needs its own approved environment and window.
 
 ## Evidence inputs
 

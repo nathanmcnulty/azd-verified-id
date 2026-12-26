@@ -210,7 +210,7 @@ function Assert-PrivateJournal([string]$Path, [switch]$Create) {
     if ($directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Refusing a linked journal directory.' }
 }
 
-function Write-Receipt($Path, $Record) {
+function Write-Receipt($Path, $Record, [switch]$PassThruHash) {
     # A post-write permissions change would briefly expose the identifiers.
     Assert-PrivateJournal ([IO.Path]::GetDirectoryName($Path))
     $options = [IO.FileStreamOptions]::new()
@@ -225,10 +225,17 @@ function Write-Receipt($Path, $Record) {
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
+    if ($PassThruHash) { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
 }
 
-function Read-Receipt($Path) {
+function Read-Receipt($Path, [ref]$Hash) {
     if (-not [IO.File]::Exists($Path)) { throw 'Missing provenance or unresolved provisioning. Preserve all resources.' }
+    if ($PSBoundParameters.ContainsKey('Hash')) {
+        # Parse and hash the same snapshot of the original intent.
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        $Hash.Value = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+        return Read-StrictObject ([Text.Encoding]::UTF8.GetString($bytes))
+    }
     return Read-StrictObject ([IO.File]::ReadAllText($Path))
 }
 
@@ -290,7 +297,7 @@ function New-Provenance($Scope, $ArmAccessToken, $WindowPath) {
         $intent.initialReads[$kind] = $initial
     }
     Assert-PrivateJournal $path -Create
-    Write-Receipt "$path/intent.json" $intent
+    $intentHash = Write-Receipt "$path/intent.json" $intent -PassThruHash
     if ('Unknown' -in $intent.resources.Values) { throw 'Unknown initial state. No generation can be staged.' }
     # Keep the generation last. A failed or incomplete stage retains the
     # create-once intent and never switches to another environment or retries.
@@ -308,11 +315,46 @@ function New-Provenance($Scope, $ArmAccessToken, $WindowPath) {
     }
     Assert-StagingState $Scope $staged
     Assert-Window $window $Scope
+    if ((Get-FileHash -LiteralPath "$path/intent.json" -Algorithm SHA256).Hash -cne $intentHash) {
+        throw 'Intent changed during staging. Preserve the journal for review.'
+    }
+    $verifiedAt = Get-Epoch
+    if ($verifiedAt -lt $intent.observed -or $verifiedAt -ge $intent.end) { throw 'Invalid staging time.' }
+    $receipt = [ordered]@{
+        schema = 'vid.staging.v1'; scope = $Scope; instance = $intent.instance; generation = $generation
+        windowId = $intent.windowId; intentSha256 = $intentHash; verifiedAt = $verifiedAt; verified = $true
+    }
+    # Publish only a flushed receipt. A partial file cannot permit registration.
+    Write-Receipt "$path/staging.pending" $receipt
+    [IO.File]::Move("$path/staging.pending", "$path/staging.json", $false)
     return $intent
 }
 
+function Read-VerifiedStaging($Path, $Scope, $Intent, $IntentHash) {
+    $file = "$Path/staging.json"
+    if (-not [IO.File]::Exists($file) -or [IO.File]::Exists("$Path/staging.pending") -or
+        [IO.File]::GetAttributes($file).HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw 'Missing or unresolved staging evidence. Stop provisioning and preserve the journal for review.'
+    }
+    $receipt = Read-Receipt $file
+    Assert-Text $receipt.schema 'vid.staging.v1' 'staging version'
+    Assert-True $receipt.verified 'verified staging'
+    Assert-Scope $receipt.scope $Scope
+    Assert-Text $receipt.instance $Intent.instance 'staging instance'
+    Assert-Text $receipt.generation $Intent.generation 'staging generation'
+    Assert-Text $receipt.windowId $Intent.windowId 'staging window'
+    Assert-Text $receipt.intentSha256 $IntentHash 'staging intent digest'
+    if ($receipt.verifiedAt -isnot [long] -or $receipt.verifiedAt -lt $Intent.observed -or
+        $receipt.verifiedAt -ge $Intent.end -or $receipt.verifiedAt -gt (Get-Epoch)) {
+        throw 'Invalid staging time.'
+    }
+    return $receipt.verifiedAt
+}
+
 function Read-Intent($Scope) {
-    $intent = Read-Receipt "$(Get-JournalPath $Scope)/intent.json"
+    $path = Get-JournalPath $Scope
+    $intentHash = $null
+    $intent = Read-Receipt "$path/intent.json" -Hash ([ref]$intentHash)
     Assert-Text $intent.schema 'vid.intent.v1' 'intent version'
     Assert-Scope $intent.scope $Scope
     Assert-True $intent.exclusive 'exclusive provisioning'
@@ -343,6 +385,8 @@ function Read-Intent($Scope) {
             Assert-Text $stamp $expected "$kind generation input"
         }
     }
+    $verifiedAt = Read-VerifiedStaging $path $Scope $intent $intentHash
+    Add-Member -InputObject $intent -NotePropertyName stagingVerifiedAt -NotePropertyValue $verifiedAt
     return $intent
 }
 
@@ -364,8 +408,6 @@ function Register-VidProvisioningAttempt {
     $path = Get-JournalPath $scope
     if ($repeat) {
         $null = Read-Completion $scope $intent
-    } elseif ((Get-Epoch) -ge $intent.end -or (Get-Epoch) -lt $intent.observed) {
-        throw 'Provisioning window closed.'
     }
     foreach ($kind in 'site','vault') {
         $flag = if ($kind -eq 'site') { $env:VERIFIED_ID_STATIC_WEB_APP_EXISTS } else { $env:VERIFIED_ID_KEY_VAULT_EXISTS }
@@ -373,14 +415,16 @@ function Register-VidProvisioningAttempt {
         Assert-Text $flag $expected "$kind discovery versus prior provenance"
     }
     if (-not $repeat) {
-        Write-Receipt "$path/attempt.json" @{generation = $intent.generation; started = Get-Epoch}
+        $started = Get-Epoch
+        if ($started -lt $intent.stagingVerifiedAt -or $started -ge $intent.end) { throw 'Provisioning window closed.' }
+        Write-Receipt "$path/attempt.json" @{generation = $intent.generation; started = $started}
     }
 }
 
 function Read-Attempt($Scope, $Intent) {
     $attempt = Read-Receipt "$(Get-JournalPath $Scope)/attempt.json"
     Assert-Text $attempt.generation $Intent.generation 'provisioning attempt'
-    if ($attempt.started -isnot [long] -or $attempt.started -lt $Intent.observed -or $attempt.started -ge $Intent.end) {
+    if ($attempt.started -isnot [long] -or $attempt.started -lt $Intent.stagingVerifiedAt -or $attempt.started -ge $Intent.end) {
         throw 'Unresolved provisioning attempt.'
     }
     return $attempt

@@ -31,6 +31,10 @@ BeforeAll {
                 $f.routes.Add("$($args[1]) $route")
                 if ($args[0] -cne 'env') { throw 'Unexpected azd operation.' }
                 if ($args[1] -ceq 'get-values') {
+                    if ($f.stageFault -eq 'final read failed' -and $f.writes.Count -eq 4) {
+                        $global:LASTEXITCODE = 1
+                        return
+                    }
                     if ($selector -ge 0 -and $f.writes.Count -eq 0) {
                         switch ($f.stageFault) {
                             'missing selection' { $global:LASTEXITCODE = 1; return }
@@ -49,6 +53,16 @@ BeforeAll {
                 if ($f.stageFault -eq 'write failure' -and $f.writes.Count -eq 2) { $global:LASTEXITCODE = 1; return }
                 if ($f.stageFault -eq 'lost empty stamp' -and $f.writes.Count -eq 3) { return }
                 $map[$args[2]] = $args[-1]
+                if ($f.stageFault -eq 'write persisted then failed' -and $f.writes.Count -eq 4) {
+                    $global:LASTEXITCODE = 1
+                    return
+                }
+                if ($f.writes.Count -eq 4) {
+                    switch ($f.stageFault) {
+                        'changed intent' { [IO.File]::AppendAllText("$($f.path)/intent.json", " ") }
+                        'existing staging file' { [IO.File]::WriteAllText("$($f.path)/staging.json", 'existing') }
+                    }
+                }
                 if ($f.writes.Count -eq 2) {
                     switch ($f.stageFault) {
                         'pending during staging' { $map.VERIFIED_ID_AUTHORITY_CREATE_PENDING = 'pending' }
@@ -60,6 +74,36 @@ BeforeAll {
                 if ($f.stageFault -eq 'wrong last value' -and $f.writes.Count -eq 4) { $map[$args[2]] = 'wrong' }
             }
         }
+    }
+
+    function Invoke-FixturePreprovision {
+        function Import-Module {}
+        function Import-VidAzdEnvironment {
+            param([switch]$PassThruProvenance)
+            & $environmentModule { param($pass) Import-VidAzdEnvironment -PassThruProvenance:$pass } $PassThruProvenance
+        }
+        function Assert-VidNoPendingAuthorityCreate {}
+        function Initialize-VidEnvironmentDefaults {}
+        function Get-VidVerifiedSubscription { [pscustomobject]@{ id=$sub; tenantId=$tenant; name='fixture' } }
+        function azd { throw 'Unexpected script-scope CLI call' }
+        function Normalize-VidHostname { param($Value) $Value }
+        function Set-VidEnvironmentValue {}
+        function ConvertTo-VidBoolean { param($Value) $Value -eq 'true' }
+        function Write-VidStep {}
+        function Write-VidInfo {}
+        function Write-VidSuccess {}
+        function Get-VidEnvironmentValue {
+            param($Name,$Default,[switch]$Required)
+            switch ($Name) {
+                VERIFIED_ID_DOMAIN { 'did.example.test' }
+                VERIFIED_ID_KEY_VAULT_SKU { 'standard' }
+                VERIFIED_ID_EMPLOYEE_CARD_BACKGROUND_COLOR { '#000000' }
+                VERIFIED_ID_EMPLOYEE_CARD_TEXT_COLOR { '#FFFFFF' }
+                VERIFIED_ID_SKIP_TENANT_BOOTSTRAP { 'true' }
+                default { 'false' }
+            }
+        }
+        & "$PSScriptRoot/../scripts/preprovision.ps1"
     }
 
     function Start-Fixture {
@@ -273,33 +317,7 @@ Describe 'Prospective infrastructure-only ownership and read-only planning' {
         $env:VERIFIED_ID_VAULT_GENERATION = 'inherited'
         $env:VERIFIED_ID_PROVISIONING_STATUS = 'InfrastructureOnly'
         $f.calls.Clear()
-        function Import-Module {}
-        function Import-VidAzdEnvironment {
-            param([switch]$PassThruProvenance)
-            & $environmentModule { param($pass) Import-VidAzdEnvironment -PassThruProvenance:$pass } $PassThruProvenance
-        }
-        function Assert-VidNoPendingAuthorityCreate {}
-        function Initialize-VidEnvironmentDefaults {}
-        function Get-VidVerifiedSubscription { [pscustomobject]@{ id=$sub; tenantId=$tenant; name='fixture' } }
-        function azd { throw 'Unexpected script-scope CLI call' }
-        function Normalize-VidHostname { param($Value) $Value }
-        function Set-VidEnvironmentValue {}
-        function ConvertTo-VidBoolean { param($Value) $Value -eq 'true' }
-        function Write-VidStep {}
-        function Write-VidInfo {}
-        function Write-VidSuccess {}
-        function Get-VidEnvironmentValue {
-            param($Name,$Default,[switch]$Required)
-            switch ($Name) {
-                VERIFIED_ID_DOMAIN { 'did.example.test' }
-                VERIFIED_ID_KEY_VAULT_SKU { 'standard' }
-                VERIFIED_ID_EMPLOYEE_CARD_BACKGROUND_COLOR { '#000000' }
-                VERIFIED_ID_EMPLOYEE_CARD_TEXT_COLOR { '#FFFFFF' }
-                VERIFIED_ID_SKIP_TENANT_BOOTSTRAP { 'true' }
-                default { 'false' }
-            }
-        }
-        & "$PSScriptRoot/../scripts/preprovision.ps1"
+        Invoke-FixturePreprovision
         (Test-Path "$($f.path)/attempt.json") | Should -Be $optIn
         if ($optIn) {
             $env:VERIFIED_ID_PROVISIONING_GENERATION | Should -Be $f.intent.generation
@@ -362,11 +380,131 @@ Describe 'Prospective infrastructure-only ownership and read-only planning' {
         $f.alternate.Count | Should -Be 1
         @($f.routes -notlike '* test').Count | Should -Be 1
         Test-Path "$($f.path)/intent.json" | Should -BeTrue
+        Test-Path "$($f.path)/staging.json" | Should -BeFalse
         Test-Path "$($f.path)/attempt.json" | Should -BeFalse
         $env:AZURE_ENV_NAME | Should -BeExactly 'caller'
         $env:VERIFIED_ID_SITE_GENERATION | Should -BeExactly 'caller-stamp'
         if ($fault -eq 'pending during staging') { $f.values.VERIFIED_ID_AUTHORITY_CREATE_PENDING | Should -BeExactly 'pending' }
         if ($fault -eq 'unexpected generation') { $f.values.VERIFIED_ID_PROVISIONING_GENERATION | Should -BeExactly 'foreign' }
+    }
+
+    It 'refuses the later hook after all four values persisted with <fault>' -ForEach @(
+        @{fault='write persisted then failed'}, @{fault='final read failed'}
+    ) {
+        Use-SwitchingAzd 0 $fault
+        $f.reused = @('group','vault')
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'false'
+        $f.values.VERIFIED_ID_KEY_VAULT_EXISTS = 'true'
+        { Start-Fixture } | Should -Throw
+        $f.writes.Count | Should -Be 4
+        $f.values.VERIFIED_ID_PROVISIONING_GENERATION | Should -Not -BeNullOrEmpty
+        $hash = (Get-FileHash "$($f.path)/intent.json").Hash
+        Test-Path "$($f.path)/staging.json" | Should -BeFalse
+        $f.stageFault = ''
+        $f.active = 'test'
+        $f.switchAfter = -1
+        { Invoke-FixturePreprovision } | Should -Throw '*unresolved staging*'
+        { Register-VidProvisioningAttempt } | Should -Throw '*unresolved staging*'
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+        Test-Path "$($f.path)/staging.json" | Should -BeFalse
+        (Get-FileHash "$($f.path)/intent.json").Hash | Should -BeExactly $hash
+        $f.writes.Count | Should -Be 4
+    }
+
+    It 'leaves only intent if the window expires at the final named read' {
+        Use-SwitchingAzd 0
+        Mock Get-Epoch -ModuleName VidCleanup {
+            if ($f.writes.Count -eq 4) { return $f.window.end }
+            return $now
+        }
+        { Start-Fixture } | Should -Throw '*evidence window*'
+        $f.writes.Count | Should -Be 4
+        Test-Path "$($f.path)/intent.json" | Should -BeTrue
+        Test-Path "$($f.path)/staging.pending" | Should -BeFalse
+        Test-Path "$($f.path)/staging.json" | Should -BeFalse
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
+    It 'publishes staging evidence for the exact intent once before the first attempt' {
+        Start-Fixture
+        $path = "$($f.path)/staging.json"
+        $receipt = Get-Content $path -Raw | ConvertFrom-Json
+        $receipt.schema | Should -BeExactly 'vid.staging.v1'
+        $receipt.verified | Should -BeTrue
+        $receipt.intentSha256 | Should -BeExactly (Get-FileHash "$($f.path)/intent.json").Hash
+        $receipt.instance | Should -BeExactly $f.intent.instance
+        $receipt.generation | Should -BeExactly $f.intent.generation
+        $receipt.windowId | Should -BeExactly $f.intent.windowId
+        $receipt.scope.environment | Should -BeExactly 'test'
+        $receipt.verifiedAt | Should -BeGreaterOrEqual $f.intent.observed
+        $receipt.verifiedAt | Should -BeLessThan $f.intent.end
+        Test-Path "$($f.path)/staging.pending" | Should -BeFalse
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+        $hash = (Get-FileHash $path).Hash
+        Register-VidProvisioningAttempt
+        { Register-VidProvisioningAttempt } | Should -Throw
+        (Get-FileHash $path).Hash | Should -BeExactly $hash
+    }
+
+    It 'fails closed if the intent changes or publication collides during staging with <fault>' -ForEach @(
+        @{fault='changed intent'}, @{fault='existing staging file'}
+    ) {
+        Use-SwitchingAzd 0 $fault
+        { Start-Fixture } | Should -Throw
+        if ($fault -eq 'existing staging file') {
+            [IO.File]::ReadAllText("$($f.path)/staging.json") | Should -BeExactly 'existing'
+            Test-Path "$($f.path)/staging.pending" | Should -BeTrue
+        } else {
+            Test-Path "$($f.path)/staging.json" | Should -BeFalse
+        }
+        $f.active = 'test'
+        $f.switchAfter = -1
+        { Register-VidProvisioningAttempt } | Should -Throw '*unresolved staging*'
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
+    It 'rejects <fault> before creating an attempt with otherwise matching markers' -ForEach @(
+        @{fault='edited intent bytes'}, @{fault='altered scope'}, @{fault='other environment'},
+        @{fault='foreign generation'}, @{fault='foreign instance'}, @{fault='wrong window'},
+        @{fault='wrong version'}, @{fault='unverified'}, @{fault='text true'},
+        @{fault='before observation'}, @{fault='window end'}, @{fault='future verification'},
+        @{fault='truncated receipt'}, @{fault='missing digest'}, @{fault='pending publication'}
+    ) {
+        Start-Fixture
+        $file = "$($f.path)/staging.json"
+        $receipt = Get-Content $file -Raw | ConvertFrom-Json
+        switch ($fault) {
+            'edited intent bytes' { [IO.File]::AppendAllText("$($f.path)/intent.json"," ") }
+            'altered scope' { $receipt.scope.vault = "$vault-other" }
+            'other environment' { $receipt.scope.environment = 'Test' }
+            'foreign generation' { $receipt.generation = [guid]::NewGuid().ToString() }
+            'foreign instance' { $receipt.instance = [guid]::NewGuid().ToString() }
+            'wrong window' { $receipt.windowId = [guid]::NewGuid().ToString() }
+            'wrong version' { $receipt.schema = 'vid.staging.v2' }
+            'unverified' { $receipt.verified = $false }
+            'text true' { $receipt.verified = 'true' }
+            'before observation' { $receipt.verifiedAt = $f.intent.observed - 1 }
+            'window end' { $receipt.verifiedAt = $f.intent.end }
+            'future verification' { $receipt.verifiedAt = $f.intent.end - 1 }
+            'missing digest' { $receipt.PSObject.Properties.Remove('intentSha256') }
+            'pending publication' { [IO.File]::WriteAllText("$($f.path)/staging.pending", 'partial') }
+        }
+        if ($fault -eq 'truncated receipt') { [IO.File]::WriteAllText($file, '{') }
+        else { $receipt | ConvertTo-Json -Depth 8 | Set-Content $file }
+        { Register-VidProvisioningAttempt } | Should -Throw
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
+    It 'requires verified staging throughout completion, repeat registration and planning' {
+        Complete-Fixture
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'true'
+        $f.values.VERIFIED_ID_KEY_VAULT_EXISTS = 'true'
+        [IO.File]::Move("$($f.path)/staging.json","$($f.path)/withheld.json")
+        { Register-VidProvisioningAttempt } | Should -Throw '*unresolved staging*'
+        { Save-VidProvisioningEvidence After -ArmAccessToken $arm } | Should -Throw '*unresolved staging*'
+        $f.calls.Clear()
+        { Read-Plan } | Should -Throw '*unresolved staging*'
+        $f.calls | Should -Be @('azd env get-values')
     }
 
     It 'does not substitute absence for an explicitly staged empty reuse stamp' {
@@ -439,14 +577,14 @@ Describe 'Prospective infrastructure-only ownership and read-only planning' {
         Complete-Fixture
         if ($IsWindows) {
             $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-            foreach ($item in @($f.path,"$($f.path)/intent.json","$($f.path)/attempt.json","$($f.path)/completion.json")) {
+            foreach ($item in @($f.path,"$($f.path)/intent.json","$($f.path)/staging.json","$($f.path)/attempt.json","$($f.path)/completion.json")) {
                 $rules = (Get-Acl -LiteralPath $item).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
                 $rules.Count | Should -Be 1
                 $rules[0].IdentityReference | Should -Be $user
             }
         } else {
             [int][IO.File]::GetUnixFileMode($f.path) | Should -Be 0x1c0 # 0700
-            foreach ($name in 'intent','attempt','completion') {
+            foreach ($name in 'intent','staging','attempt','completion') {
                 [int][IO.File]::GetUnixFileMode("$($f.path)/$name.json") | Should -Be 0x180 # 0600
             }
         }
