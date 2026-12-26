@@ -103,6 +103,68 @@ Describe 'Authority creation and reconciliation' {
             return [pscustomobject]@{ id = 'authority' }
         }
     }
+    It 'blocks <case> before onboarding, intent or create' -ForEach @(
+        @{ case = 'empty first page'; json = '{"value":[],"@odata.nextLink":"https://inventory.example.test/page2"}' }
+        @{ case = 'nextLink'; json = '{"value":[],"nextLink":"next"}' }
+        @{ case = 'token'; json = '{"value":[],"continuationToken":"next"}' }
+        @{ case = 'partial'; json = '{"value":[],"isPartial":true}' }
+        @{ case = 'truncation'; json = '{"value":[],"truncated":true}' }
+        @{ case = 'error alongside value'; json = '{"value":[],"error":{"code":"unavailable"}}' }
+        @{ case = 'failed response'; json = '{"value":[],"status":403}' }
+        @{ case = 'inconsistent count'; json = '{"value":[],"@odata.count":1}' }
+        @{ case = 'coerced count'; json = '{"value":[],"count":"0"}' }
+        @{ case = 'non-array'; json = '{"value":{}}' }
+        @{ case = 'null entry'; json = '{"value":[null]}' }
+        @{ case = 'nested page'; json = '[{"value":[],"nextLink":"next"}]' }
+        @{ case = 'missing ID'; json = '{"value":[{"didModel":{"did":"did:web:other.test","linkedDomainUrls":[]}}]}' }
+        @{ case = 'blank DID'; json = '{"value":[{"id":"other","didModel":{"did":" ","linkedDomainUrls":[]}}]}' }
+        @{ case = 'malformed origins'; json = '{"value":[{"id":"other","didModel":{"did":"did:web:other.test","linkedDomainUrls":[null]}}]}' }
+    ) {
+        $state.response = ConvertFrom-Json -InputObject $json -NoEnumerate
+        Mock Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin { return ,$state.response } -ParameterFilter { $Method -eq 'GET' }
+        { Initialize-VidTenant @target } | Should -Throw '*inventory*'
+        Should -Invoke Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin -Exactly -Times 1
+        Should -Invoke Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin -ParameterFilter { $Method -eq 'POST' } -Exactly -Times 0
+        Should -Invoke Set-VidEnvironmentValue -ModuleName VerifiedIdAdmin -Exactly -Times 0
+        Should -Invoke Set-VidServicePolicies -ModuleName VerifiedIdAdmin -Exactly -Times 0
+    }
+    It 'checks the whole page even with an exact persisted match' {
+        $state.inventory += [pscustomobject]@{ id = 'bad' }
+        $state.visible = 1
+        { Initialize-VidTenant @target -PersistedAuthorityId 'authority' } | Should -Throw '*inventory*'
+        Should -Invoke Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin -ParameterFilter { $Method -eq 'POST' } -Exactly -Times 0
+    }
+    It 'retains intent when the readback contains the new ID on a partial page' {
+        Mock Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin {
+            $state.reads++
+            if ($state.reads -eq 1) { return [pscustomobject]@{ value = @() } }
+            [pscustomobject]@{ value = $state.inventory; '@odata.nextLink' = 'https://inventory.example.test/page2' }
+        } -ParameterFilter { $Method -eq 'GET' }
+        { Initialize-VidTenant @target } | Should -Throw '*inventory*'
+        $state.creates | Should -Be 1
+        $state.reads | Should -Be 2
+        $state.values.VERIFIED_ID_AUTHORITY_CREATE_PENDING | Should -Be 'did:web:did.example.test'
+        $state.values.VERIFIED_ID_AUTHORITY_ID | Should -BeNullOrEmpty
+        Should -Invoke Get-VidDocuments -ModuleName VerifiedIdAdmin -Exactly -Times 0
+    }
+    It 'supports complete <shape> empty and singleton inventories' -ForEach @(
+        @{ shape = 'array' }, @{ shape = 'value' }, @{ shape = 'counted' }
+    ) {
+        $state.shape = $shape
+        Mock Invoke-VidAdminRequest -ModuleName VerifiedIdAdmin {
+            $state.reads++
+            $items = @()
+            if ($state.reads -gt 1) { $items = $state.inventory }
+            switch ($state.shape) {
+                array { return ,$items }
+                value { return [pscustomobject]@{ value = $items } }
+                counted { return [pscustomobject]@{ value = $items; '@odata.count' = $items.Length; '@odata.context' = 'https://inventory.example.test/$metadata' } }
+            }
+        } -ParameterFilter { $Method -eq 'GET' }
+        { Initialize-VidTenant @target } | Should -Throw '*Stop at document generation*'
+        $state.creates | Should -Be 1
+        $state.values.VERIFIED_ID_AUTHORITY_ID | Should -Be 'authority'
+    }
     It 'polls past empty inventory and saves a verified ID before generating documents' {
         { Initialize-VidTenant @target } | Should -Throw '*Stop at document generation*'
         $state.reads | Should -Be 3
@@ -273,5 +335,52 @@ Describe 'Persisted validation types' {
             Invoke-VidWellKnownValidation -AuthorityId authority -ExpectedDid 'did:web:did.example.test' -AccessToken fixture -MaxValidationAttempts 1 -MaxPollAttempts 1 -RequestInvoker $invoke
         } | Should -Throw '*did not persist*'
         ($requests -join ',') | Should -Be 'GET,POST,GET'
+    }
+}
+
+Describe 'Collection GET transport' {
+    BeforeEach {
+        $common = (Get-Module VerifiedId).NestedModules | Where-Object Name -eq Common
+        $http = @{ status = 200; headers = @{}; body = @(); calls = 0 }
+        & $common {
+            param($fixture)
+            $script:inventoryFixture = $fixture
+            function script:Invoke-RestMethod {
+                param($Method, $Uri, $Headers, $MaximumRedirection, $StatusCodeVariable, $ResponseHeadersVariable)
+                $script:inventoryFixture.calls++
+                if ($Method -ne 'GET' -or $MaximumRedirection -ne 0 -or
+                    $Uri -ne 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities') {
+                    throw 'Unexpected request'
+                }
+                Set-Variable -Scope 1 -Name $StatusCodeVariable -Value $script:inventoryFixture.status
+                Set-Variable -Scope 1 -Name $ResponseHeadersVariable -Value $script:inventoryFixture.headers
+                return ,$script:inventoryFixture.body
+            }
+        } $http
+    }
+    AfterEach {
+        & $common {
+            Remove-Item Function:script:Invoke-RestMethod
+            Remove-Variable inventoryFixture -Scope Script
+        }
+    }
+    It 'preserves complete empty and singleton arrays through the request helpers' {
+        @(Get-VidAuthorities -AccessToken fixture).Count | Should -Be 0
+        $http.body = @([pscustomobject]@{
+            id = 'one'; didModel = @{ did = 'did:web:did.example.test'; linkedDomainUrls = @('https://did.example.test') }
+        })
+        (Get-VidAuthorities -AccessToken fixture).id | Should -Be 'one'
+        $http.calls | Should -Be 2
+    }
+    It 'stops on <case> without reading another page' -ForEach @(
+        @{ case = 'partial content'; code = 206; metadata = @{} }
+        @{ case = 'content range'; code = 200; metadata = @{ 'Content-Range' = 'items 0-1/3' } }
+        @{ case = 'continuation header'; code = 200; metadata = @{ 'x-ms-continuation' = 'next' } }
+        @{ case = 'link header'; code = 200; metadata = @{ Link = '<https://inventory.example.test/page2>; rel="next"' } }
+    ) {
+        $http.status = $code
+        $http.headers = $metadata
+        { Get-VidAuthorities -AccessToken fixture } | Should -Throw '*inventory HTTP response*'
+        $http.calls | Should -Be 1
     }
 }

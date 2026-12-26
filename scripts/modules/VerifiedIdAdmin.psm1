@@ -2,6 +2,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
+
 $script:VerifiedIdBaseUri = 'https://verifiedid.did.msidentity.com'
 
 function Invoke-VidAdminRequest {
@@ -18,6 +20,7 @@ function Invoke-VidAdminRequest {
         Uri = "$($script:VerifiedIdBaseUri)$Path"
         Headers = @{ Authorization = "Bearer $AccessToken" }
         NoRetry = $NoRetry
+        Inventory = $Method -eq 'GET' -and $Path -match '/(authorities|contracts)$'
     }
     if ($PSBoundParameters.ContainsKey('Body')) { $parameters.Body = $Body }
     return Invoke-VidRestMethod @parameters
@@ -35,11 +38,7 @@ function Invoke-VidAdminOperation {
 function Get-VidAuthorities {
     param([Parameter(Mandatory)][string]$AccessToken)
     $result = Invoke-VidAdminRequest -Method GET -Path '/v1.0/verifiableCredentials/authorities' -AccessToken $AccessToken
-    if ($result -is [array]) { return $result }
-    if ($null -ne $result -and $null -ne $result.PSObject.Properties['value'] -and $result.value -is [array]) {
-        return $result.value
-    }
-    throw 'Verified ID did not return an authority inventory. Reconcile before proceeding.'
+    Get-CompleteInventory -Response $result -Kind Authority
 }
 
 function Find-VidAuthority {
@@ -244,9 +243,10 @@ function Get-VidVerifiedEmployeeContract {
     $result = Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
         Method = 'GET'; Path = "/v1.0/verifiableCredentials/authorities/$AuthorityId/contracts"; AccessToken = $AccessToken
     }
-    $contracts = if ($null -ne $result -and $null -ne $result.PSObject.Properties['value']) { @($result.value) } elseif ($result -is [Array]) { @($result) } else { @() }
+    $contracts = @(Get-CompleteInventory -Response $result -Kind Contract)
     $contractMatches = @($contracts | Where-Object {
-        $_.name -eq 'VerifiedEmployee' -or @($_.rules.vc.type) -contains 'VerifiedEmployee'
+        ($null -ne $_.PSObject.Properties['name'] -and $_.name -eq 'VerifiedEmployee') -or
+            @($_.rules.vc.type) -contains 'VerifiedEmployee'
     })
     if ($contractMatches.Count -gt 1) { throw 'Multiple VerifiedEmployee contracts were returned for this authority.' }
     if ($contractMatches.Count -eq 1) { return $contractMatches[0] }
@@ -392,8 +392,7 @@ function Initialize-VidTenant {
     $needsCreate = $null -eq $authority
     if ($needsCreate) {
         foreach ($entry in $authorities) {
-            if ($null -eq $entry -or $null -eq $entry.PSObject.Properties['didModel'] -or
-                $entry.didModel.did -isnot [string] -or $entry.didModel.did -eq "did:web:$Hostname") {
+            if ($entry.didModel.did -eq "did:web:$Hostname") {
                 throw 'Incomplete or conflicting authority inventory. Reconcile before creating an authority.'
             }
         }
@@ -488,22 +487,11 @@ function Invoke-VidTenantOptOut {
     } | Out-Null
 
     for ($attempt = 1; $attempt -le $MaxPollAttempts; $attempt++) {
-        try {
-            $result = Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
-                Method = 'GET'; Path = '/v1.0/verifiableCredentials/authorities'; AccessToken = $AccessToken; NoRetry = $true
-            }
-            $authorities = @(if ($null -eq $result) {
-                @()
-            } elseif ($null -ne $result.PSObject.Properties['value']) {
-                $result.value
-            } elseif ($result -is [Array]) {
-                $result
-            })
-            if ($authorities.Count -eq 0) { return }
-        } catch {
-            if ((Get-VidHttpStatusCode -ErrorRecord $_) -in @(404, 410)) { return }
-            throw
+        $result = Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
+            Method = 'GET'; Path = '/v1.0/verifiableCredentials/authorities'; AccessToken = $AccessToken; NoRetry = $true
         }
+        $authorities = @(Get-CompleteInventory -Response $result -Kind Presence)
+        if ($authorities.Count -eq 0) { return }
         if ($attempt -lt $MaxPollAttempts) {
             if ($null -ne $DelayInvoker) { & $DelayInvoker 5 } else { Start-Sleep -Seconds 5 }
         }

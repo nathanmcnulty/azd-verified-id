@@ -2,6 +2,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
+
 function Write-VidStep {
     param([Parameter(Mandatory)][string]$Message)
     Write-Host ""
@@ -146,6 +148,7 @@ function Invoke-VidRestMethod {
         [hashtable]$Headers = @{},
         [AllowNull()][object]$Body,
         [ValidateRange(1, 10)][int]$MaxAttempts = 4,
+        [switch]$Inventory,
         [switch]$NoRetry
     )
 
@@ -164,6 +167,7 @@ function Invoke-VidRestMethod {
                 $parameters.ContentType = 'application/json'
                 $parameters.Body = $Body | ConvertTo-Json -Depth 50 -Compress
             }
+            if ($Inventory) { return Invoke-InventoryGet -Parameters $parameters }
             return Invoke-RestMethod @parameters
         } catch {
             $statusCode = Get-VidHttpStatusCode -ErrorRecord $_

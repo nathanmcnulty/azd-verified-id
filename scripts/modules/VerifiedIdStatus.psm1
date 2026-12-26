@@ -2,6 +2,7 @@
 Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot 'DomainLinkClaims.ps1')
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
 
 function Test-VidStatusHost {
     param([string]$Hostname)
@@ -15,7 +16,12 @@ function Invoke-VidStatusGet {
     if ($Uri.Scheme -ne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or $Uri.Query -or $Uri.Fragment) { throw 'Invalid status request boundary.' }
     if ($AdminAccessToken) {
         if ($Uri.Host -cne 'verifiedid.did.msidentity.com' -or $Uri.AbsolutePath -notmatch '^/v1\.0/verifiableCredentials/(authorities(?:/[a-zA-Z0-9-]+/contracts(?:/[a-zA-Z0-9-]+)?)?|organizationSettings/myAccount)$') { throw 'Invalid admin status route.' }
-        Invoke-RestMethod -Method Get -Uri $Uri -Authentication Bearer -Token $AdminAccessToken -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
+        $parameters = @{
+            Method = 'Get'; Uri = $Uri; Authentication = 'Bearer'; Token = $AdminAccessToken
+            MaximumRedirection = 0; TimeoutSec = 30; ErrorAction = 'Stop'
+        }
+        if ($Uri.AbsolutePath -match '/(authorities|contracts)$') { return Invoke-InventoryGet -Parameters $parameters }
+        Invoke-RestMethod @parameters
     } else {
         if (-not (Test-VidStatusHost $PublicHostname) -or $Uri.Host -cne $PublicHostname.ToLowerInvariant() -or $Uri.AbsolutePath -notin @('/.well-known/did.json', '/.well-known/did-configuration.json')) { throw 'Invalid public status route.' }
         Invoke-RestMethod -Method Get -Uri $Uri -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
@@ -91,7 +97,7 @@ function Get-VerifiedIdSetupStatus {
     if ($tokenValid) {
         try {
             $response = Invoke-VidStatusGet -Uri 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities' -AdminAccessToken $AdminAccessToken
-            $all = if ($response -is [array]) { $response } else { $response.value }
+            $all = @(Get-CompleteInventory -Response $response -Kind Authority)
             $candidates = @($all | Where-Object {
                 $_.didModel.did -is [string] -and [string]::Equals($_.didModel.did, $did, [StringComparison]::Ordinal) -and
                     @($_.didModel.linkedDomainUrls).Where({
@@ -119,7 +125,7 @@ function Get-VerifiedIdSetupStatus {
             $path = "/v1.0/verifiableCredentials/authorities/$($authority.id)/contracts"
             if ($ContractId) { $path += "/$ContractId" }
             $response = Invoke-VidStatusGet -Uri "https://verifiedid.did.msidentity.com$path" -AdminAccessToken $AdminAccessToken
-            $all = if ($ContractId) { @($response) } elseif ($response -is [array]) { $response } else { $response.value }
+            $all = @(if ($ContractId) { $response } else { Get-CompleteInventory -Response $response -Kind Contract })
             $candidates = @($all | Where-Object {
                 # Get-contract can omit authorityId. A present binding must
                 # agree with the selected authority, including list responses.
