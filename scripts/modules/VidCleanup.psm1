@@ -13,7 +13,7 @@ $script:selectedKeys = @('AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID','AZURE_RESOUR
     'TEMP_PERMISSION_GRANT_ID','TEMP_TENANT_ID','SKIP_TENANT_BOOTSTRAP','PROVISIONING_STATUS','TENANT_STATUS',
     'DOMAIN_VALIDATION_STATUS','EMPLOYEE_STATUS','MY_ACCOUNT_STATUS','DEPLOYER_OBJECT_ID','STATIC_WEB_APP_NAME',
     'KEY_VAULT_NAME','DOMAIN','DID','ORIGIN','STATIC_WEB_APP_ID','KEY_VAULT_ID','STATIC_WEB_APP_HOSTNAME',
-    'ENVIRONMENT_INSTANCE','ENVIRONMENT_INSTANCE','PROVISIONING_GENERATION','SITE_GENERATION','VAULT_GENERATION','STATIC_WEB_APP_EXISTS','KEY_VAULT_EXISTS'
+    'ENVIRONMENT_INSTANCE','PROVISIONING_GENERATION','SITE_GENERATION','VAULT_GENERATION','STATIC_WEB_APP_EXISTS','KEY_VAULT_EXISTS'
 ).ForEach({ "VERIFIED_ID_$_" })
 
 function Read-StrictObject([string]$Json) {
@@ -44,8 +44,7 @@ function Assert-True($Value, $Name) {
     if ($Value -isnot [bool] -or -not $Value) { throw "Missing $Name evidence." }
 }
 
-function Get-SelectedScope([switch]$Before, [switch]$Attempt) {
-    Import-VidAzdEnvironment -SelectedKeys $script:selectedKeys
+function Resolve-SelectedScope([switch]$Before, [switch]$Attempt) {
     if (Get-VidEnvironmentValue VERIFIED_ID_AUTHORITY_CREATE_PENDING) {
         throw 'Reconcile the pending authority create before proceeding. Do not replay the request.'
     }
@@ -83,7 +82,7 @@ function Get-SelectedScope([switch]$Before, [switch]$Attempt) {
         vault = "$group/providers/Microsoft.KeyVault/vaults/$vault"
     }
     if ($Before) {
-        foreach ($key in 'PROVISIONING_GENERATION','SITE_GENERATION','VAULT_GENERATION','KEY_VAULT_ID','STATIC_WEB_APP_ID','STATIC_WEB_APP_HOSTNAME') {
+        foreach ($key in 'ENVIRONMENT_INSTANCE','PROVISIONING_GENERATION','SITE_GENERATION','VAULT_GENERATION','KEY_VAULT_ID','STATIC_WEB_APP_ID','STATIC_WEB_APP_HOSTNAME') {
             if ($Attempt -and ($key.EndsWith('_GENERATION') -or $key -eq 'ENVIRONMENT_INSTANCE')) { continue }
             if (Get-VidEnvironmentValue "VERIFIED_ID_$key") { throw 'An existing deployment cannot acquire prospective ownership.' }
         }
@@ -184,9 +183,43 @@ function Get-JournalPath($Scope) {
     return Join-Path $PSScriptRoot "../../.azure/$($Scope.environment)/verified-id-provenance"
 }
 
+function Assert-PrivateJournal([string]$Path, [switch]$Create) {
+    $directory = [IO.DirectoryInfo]::new($Path)
+    if ($IsWindows) {
+        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        if ($Create) {
+            $security = [Security.AccessControl.DirectorySecurity]::new()
+            $security.SetAccessRuleProtection($true, $false)
+            $security.SetOwner($owner)
+            $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $owner, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+            [IO.FileSystemAclExtensions]::Create($directory, $security)
+        }
+        $acl = [IO.FileSystemAclExtensions]::GetAccessControl($directory)
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $owner -or
+            $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $owner -or
+            $rules[0].AccessControlType -ne 'Allow' -or -not $rules[0].InheritanceFlags.HasFlag([Security.AccessControl.InheritanceFlags]::ObjectInherit)) {
+            throw 'The journal requires a private, owner-only directory.'
+        }
+    } else {
+        $private = [IO.UnixFileMode]'UserRead, UserWrite, UserExecute'
+        if ($Create) { $null = [IO.Directory]::CreateDirectory($Path, $private) }
+        if ([IO.File]::GetUnixFileMode($Path) -ne $private) { throw 'The journal requires a private directory (0700).' }
+    }
+    if ($directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Refusing a linked journal directory.' }
+}
+
 function Write-Receipt($Path, $Record) {
+    # A post-write permissions change would briefly expose the identifiers.
+    Assert-PrivateJournal ([IO.Path]::GetDirectoryName($Path))
+    $options = [IO.FileStreamOptions]::new()
+    $options.Mode = [IO.FileMode]::CreateNew
+    $options.Access = [IO.FileAccess]::Write
+    $options.Share = [IO.FileShare]::None
+    if (-not $IsWindows) { $options.UnixCreateMode = [IO.UnixFileMode]'UserRead, UserWrite' }
     $json = ConvertTo-Json -InputObject $Record -Depth 12 -Compress
-    $file = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $file = [IO.File]::Open($Path, $options)
     try {
         $bytes = [Text.Encoding]::UTF8.GetBytes($json)
         $file.Write($bytes, 0, $bytes.Length)
@@ -240,7 +273,7 @@ function New-Provenance($Scope, $ArmAccessToken, $WindowPath) {
         }
         $intent.initialReads[$kind] = $initial
     }
-    $null = [IO.Directory]::CreateDirectory($path)
+    Assert-PrivateJournal $path -Create
     Write-Receipt "$path/intent.json" $intent
     if ('Unknown' -in $intent.resources.Values) { throw 'Unknown initial state. No generation can be staged.' }
     Assert-Window $window $Scope
@@ -290,10 +323,19 @@ function Read-Intent($Scope) {
 }
 
 function Register-VidProvisioningAttempt {
-    # Only the prospective opt-in uses this boundary. Re-import selected values
-    # before trusting the flags refreshed by the existing initializer.
-    $repeat = [bool]$env:VERIFIED_ID_PROVISIONING_STATUS
-    $scope = Get-SelectedScope -Before:(-not $repeat) -Attempt
+    param([hashtable]$ExpectedProvenance)
+
+    # Discovery may refresh existence flags. The selected generation and phase
+    # must still match the hook's original snapshot before recording an attempt.
+    $selected = Import-VidAzdEnvironment -SelectedKeys $script:selectedKeys -PassThruProvenance
+    if (-not $selected) { throw 'No selected provisioning generation.' }
+    if ($ExpectedProvenance) {
+        foreach ($key in @($ExpectedProvenance.Keys) + @($selected.Keys)) {
+            if ($ExpectedProvenance[$key] -cne $selected[$key]) { throw 'Selected provisioning state changed during preflight.' }
+        }
+    }
+    $repeat = [bool]$selected['VERIFIED_ID_PROVISIONING_STATUS']
+    $scope = Resolve-SelectedScope -Before:(-not $repeat) -Attempt
     $intent = Read-Intent $scope
     $path = Get-JournalPath $scope
     if ($repeat) {
@@ -393,11 +435,14 @@ function Save-VidProvisioningEvidence {
     param([Parameter(Mandatory)][ValidateSet('Before','After')][string]$Phase,
         [Security.SecureString]$ArmAccessToken, [string]$WindowPath)
 
-    $scope = Get-SelectedScope -Before:($Phase -eq 'Before')
-    $null = Get-VidVerifiedSubscription -SubscriptionId $scope.subscription -TenantId $scope.tenant
-    Assert-ReadContext $scope $ArmAccessToken
-    if ($Phase -eq 'Before') { return New-Provenance $scope $ArmAccessToken $WindowPath }
-    return Complete-Provenance $scope $ArmAccessToken
+    Invoke-InLocalEnvironment {
+        Import-VidAzdEnvironment -SelectedKeys $script:selectedKeys
+        $scope = Resolve-SelectedScope -Before:($Phase -eq 'Before')
+        $null = Get-VidVerifiedSubscription -SubscriptionId $scope.subscription -TenantId $scope.tenant
+        Assert-ReadContext $scope $ArmAccessToken
+        if ($Phase -eq 'Before') { return New-Provenance $scope $ArmAccessToken $WindowPath }
+        return Complete-Provenance $scope $ArmAccessToken
+    }
 }
 
 function Assert-NoAuthorityDependency($Scope, $Token, $SiteHost) {
@@ -436,12 +481,18 @@ function Assert-CurrentCustody($Evidence, $Scope, $Intent, $Completion) {
     if ($Evidence.start -lt $Completion.completed -or $Evidence.end - $Evidence.start -gt 900) {
         throw 'Require fresh custody evidence covering at most 15 minutes.'
     }
-    foreach ($field in 'exclusiveEndpointCustody','noExternalRoutes','noExternalConsumers','noSharedDependencies','noVaultConsumers') {
-        Assert-True $Evidence.$field $field
+    Assert-True $Evidence.noSharedDependencies 'noSharedDependencies'
+    if ($Intent.resources.site -eq 'NewCandidate') {
+        foreach ($field in 'exclusiveEndpointCustody','noExternalRoutes','noExternalConsumers') {
+            Assert-True $Evidence.$field $field
+        }
+    }
+    if ($Intent.resources.vault -eq 'NewCandidate') {
+        Assert-True $Evidence.noVaultConsumers 'noVaultConsumers'
     }
 }
 
-function Assert-DependencyInventory($Scope, $Token) {
+function Assert-DependencyInventory($Scope, $Token, [string[]]$Candidates) {
     $group = $Scope.group
     $listed = @(Read-Collection $Scope $Token "$group/resources" '2021-04-01' "$group/providers")
     $unrelated = [Collections.Generic.List[string]]::new()
@@ -450,21 +501,28 @@ function Assert-DependencyInventory($Scope, $Token) {
     }
     foreach ($entry in $listed) {
         if ($entry.id -in $Scope.site,$Scope.vault) { continue }
-        if ($entry.id.StartsWith("$($Scope.site)/", [StringComparison]::OrdinalIgnoreCase) -or
-            $entry.id.StartsWith("$($Scope.vault)/", [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected dependent child resource.' }
+        foreach ($candidate in $Candidates) {
+            if ($entry.id.StartsWith("$candidate/", [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Unexpected dependent child resource.'
+            }
+        }
         $unrelated.Add($entry.id)
     }
-    foreach ($parent in "/subscriptions/$($Scope.subscription)",$group,$Scope.site,$Scope.vault) {
+    foreach ($parent in @("/subscriptions/$($Scope.subscription)",$group) + $Candidates) {
         $locks = "$parent/providers/Microsoft.Authorization/locks"
         if (@(Read-Collection $Scope $Token $locks '2016-09-01' $locks).Count) { throw 'A management lock prevents a clean dependency assessment.' }
     }
-    foreach ($child in 'customDomains','linkedBackends','userProvidedFunctionApps','privateEndpointConnections') {
-        $path = "$($Scope.site)/$child"
-        if (@(Read-Collection $Scope $Token $path '2024-11-01' $path).Count) { throw "Site dependency in $child." }
+    if ($Scope.site -in $Candidates) {
+        foreach ($child in 'customDomains','linkedBackends','userProvidedFunctionApps','privateEndpointConnections') {
+            $path = "$($Scope.site)/$child"
+            if (@(Read-Collection $Scope $Token $path '2024-11-01' $path).Count) { throw "Site dependency in $child." }
+        }
     }
-    foreach ($child in 'privateEndpointConnections','keys') {
-        $path = "$($Scope.vault)/$child"
-        if (@(Read-Collection $Scope $Token $path '2023-07-01' $path).Count) { throw "Vault dependency in $child." }
+    if ($Scope.vault -in $Candidates) {
+        foreach ($child in 'privateEndpointConnections','keys') {
+            $path = "$($Scope.vault)/$child"
+            if (@(Read-Collection $Scope $Token $path '2023-07-01' $path).Count) { throw "Vault dependency in $child." }
+        }
     }
     return $unrelated
 }
@@ -473,7 +531,8 @@ function Read-PlanEvidence {
     [CmdletBinding()]
     param([Security.SecureString]$ArmAccessToken, [Security.SecureString]$AdminAccessToken, [string]$CustodyPath)
 
-    $scope = Get-SelectedScope
+    Import-VidAzdEnvironment -SelectedKeys $script:selectedKeys
+    $scope = Resolve-SelectedScope
     $intent = Read-Intent $scope
     $completion = Read-Completion $scope $intent
     $custody = Read-Receipt $CustodyPath
@@ -489,23 +548,27 @@ function Read-PlanEvidence {
         if ($kind -eq 'group') { continue }
         if ($kind -eq 'site') {
             Assert-Text $resource.properties.defaultHostname $completion.siteHost 'current site hostname'
-            foreach ($field in 'customDomains','linkedBackends','userProvidedFunctionApps','privateEndpointConnections','repositoryUrl') {
+        }
+        # Both identities, cross-resource custody and every authority remain in
+        # scope. Local dependencies of an excluded resource are not candidates.
+        if ($intent.resources.$kind -eq 'Reused') {
+            if ($completion.created.PSObject.Properties[$kind]) { throw 'Conflicting reused resource evidence.' }
+            $excluded.Add(@{id=$scope[$kind]; reason='Reused'})
+            continue
+        }
+        if ($kind -eq 'site') {
+            foreach ($field in 'customDomains','linkedBackends','userProvidedFunctionApps','repositoryUrl') {
                 if ($resource.properties.PSObject.Properties[$field] -and $resource.properties.$field) { throw "Configured site dependency in $field." }
             }
         }
         if ($resource.properties.PSObject.Properties['privateEndpointConnections'] -and $resource.properties.privateEndpointConnections) {
             throw 'Private endpoint dependency.'
         }
-        if ($intent.resources.$kind -eq 'Reused') {
-            if ($completion.created.PSObject.Properties[$kind]) { throw 'Conflicting reused resource evidence.' }
-            $excluded.Add(@{id=$scope[$kind]; reason='Reused'})
-            continue
-        }
         $current = Get-Creation $scope $ArmAccessToken $intent $kind $resource
         foreach ($key in $current.Keys) { Assert-Text $completion.created.$kind.$key $current[$key] "creation receipt $key" }
         $eligible.Add($scope[$kind])
     }
-    foreach ($id in @(Assert-DependencyInventory $scope $ArmAccessToken)) {
+    foreach ($id in @(Assert-DependencyInventory $scope $ArmAccessToken $eligible.ToArray())) {
         $excluded.Add(@{id=$id; reason='Outside recorded child set'})
     }
     Assert-NoAuthorityDependency $scope $AdminAccessToken $completion.siteHost
@@ -522,10 +585,16 @@ function Get-VidCleanupPlan {
     [CmdletBinding()]
     param([Security.SecureString]$ArmAccessToken, [Security.SecureString]$AdminAccessToken, [string]$CustodyPath)
 
-    # Import into this process only for the duration of the read-only command.
+    Invoke-InLocalEnvironment {
+        Read-PlanEvidence -ArmAccessToken $ArmAccessToken -AdminAccessToken $AdminAccessToken -CustodyPath $CustodyPath
+    }
+}
+
+function Invoke-InLocalEnvironment([scriptblock]$Action) {
+    # Staged azd values belong to their selected environment only.
     $saved = @{}
     foreach ($key in $script:selectedKeys) { $saved[$key] = [Environment]::GetEnvironmentVariable($key) }
-    try { Read-PlanEvidence @PSBoundParameters }
+    try { & $Action }
     finally {
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
     }

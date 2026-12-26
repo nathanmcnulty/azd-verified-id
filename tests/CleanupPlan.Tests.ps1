@@ -214,6 +214,181 @@ Describe 'Prospective infrastructure-only ownership and read-only planning' {
         $global:LASTEXITCODE = $priorExit
     }
 
+    It 'uses selected provenance for the preprovision hook with opt-in = <optIn>' -ForEach @(
+        @{optIn=$false}, @{optIn=$true}
+    ) {
+        if ($optIn) { Start-Fixture }
+        $env:VERIFIED_ID_PROVISIONING_GENERATION = 'inherited'
+        $env:VERIFIED_ID_ENVIRONMENT_INSTANCE = 'inherited'
+        $env:VERIFIED_ID_SITE_GENERATION = 'inherited'
+        $env:VERIFIED_ID_VAULT_GENERATION = 'inherited'
+        $env:VERIFIED_ID_PROVISIONING_STATUS = 'InfrastructureOnly'
+        $f.calls.Clear()
+        function Import-Module {}
+        function Import-VidAzdEnvironment {
+            param([switch]$PassThruProvenance)
+            & $environmentModule { param($pass) Import-VidAzdEnvironment -PassThruProvenance:$pass } $PassThruProvenance
+        }
+        function Assert-VidNoPendingAuthorityCreate {}
+        function Initialize-VidEnvironmentDefaults {}
+        function Get-VidVerifiedSubscription { [pscustomobject]@{ id=$sub; tenantId=$tenant; name='fixture' } }
+        function azd { throw 'Unexpected script-scope CLI call' }
+        function Normalize-VidHostname { param($Value) $Value }
+        function Set-VidEnvironmentValue {}
+        function ConvertTo-VidBoolean { param($Value) $Value -eq 'true' }
+        function Write-VidStep {}
+        function Write-VidInfo {}
+        function Write-VidSuccess {}
+        function Get-VidEnvironmentValue {
+            param($Name,$Default,[switch]$Required)
+            switch ($Name) {
+                VERIFIED_ID_DOMAIN { 'did.example.test' }
+                VERIFIED_ID_KEY_VAULT_SKU { 'standard' }
+                VERIFIED_ID_EMPLOYEE_CARD_BACKGROUND_COLOR { '#000000' }
+                VERIFIED_ID_EMPLOYEE_CARD_TEXT_COLOR { '#FFFFFF' }
+                VERIFIED_ID_SKIP_TENANT_BOOTSTRAP { 'true' }
+                default { 'false' }
+            }
+        }
+        & "$PSScriptRoot/../scripts/preprovision.ps1"
+        (Test-Path "$($f.path)/attempt.json") | Should -Be $optIn
+        if ($optIn) {
+            $env:VERIFIED_ID_PROVISIONING_GENERATION | Should -Be $f.intent.generation
+        } else {
+            $env:VERIFIED_ID_PROVISIONING_GENERATION | Should -BeNullOrEmpty
+            $f.calls | Should -Be @('azd env get-values')
+        }
+        $env:VERIFIED_ID_PROVISIONING_STATUS | Should -BeNullOrEmpty
+    }
+
+    It 'captures into the selected environment without leaking generation into the caller' {
+        $env:VERIFIED_ID_PROVISIONING_GENERATION = 'ambient'
+        Start-Fixture
+        $env:VERIFIED_ID_PROVISIONING_GENERATION | Should -Be 'ambient'
+        $f.values.VERIFIED_ID_PROVISIONING_GENERATION | Should -Be $f.intent.generation
+    }
+
+    It 'chooses the first attempt from one selected snapshot despite ambient completion' {
+        Start-Fixture
+        $env:VERIFIED_ID_PROVISIONING_STATUS = 'InfrastructureOnly'
+        $f.calls.Clear()
+        Register-VidProvisioningAttempt
+        $f.calls | Should -Be @('azd env get-values')
+        Test-Path "$($f.path)/attempt.json" | Should -BeTrue
+    }
+
+    It 'validates a selected repeat even when the caller has no history' {
+        Complete-Fixture
+        $env:VERIFIED_ID_PROVISIONING_STATUS = $null
+        $f.values.VERIFIED_ID_STATIC_WEB_APP_EXISTS = 'true'
+        $f.values.VERIFIED_ID_KEY_VAULT_EXISTS = 'true'
+        Register-VidProvisioningAttempt
+        $f.calls | Should -Be @('azd env get-values')
+    }
+
+    It 'stops before writing on a mid-preflight change to <field>' -ForEach @(
+        @{field='VERIFIED_ID_PROVISIONING_STATUS'}, @{field='VERIFIED_ID_SITE_GENERATION'}, @{field='AZURE_ENV_NAME'}
+    ) {
+        Start-Fixture
+        $snapshot = & $environmentModule { Import-VidAzdEnvironment -PassThruProvenance }
+        $f.values[$field] = 'changed'
+        { Register-VidProvisioningAttempt -ExpectedProvenance $snapshot } | Should -Throw '*changed during preflight*'
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
+    It 'refuses an inherited substitute for a missing selected <field>' -ForEach @(
+        @{field='VERIFIED_ID_ENVIRONMENT_INSTANCE'}, @{field='VERIFIED_ID_PROVISIONING_GENERATION'},
+        @{field='VERIFIED_ID_SITE_GENERATION'}, @{field='VERIFIED_ID_VAULT_GENERATION'}
+    ) {
+        Start-Fixture
+        [Environment]::SetEnvironmentVariable($field,$f.values[$field])
+        $f.values.Remove($field)
+        { Register-VidProvisioningAttempt } | Should -Throw
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
+    It 'refuses a new capture with a preexisting selected instance and no generation' {
+        $f.values.VERIFIED_ID_ENVIRONMENT_INSTANCE = [guid]::NewGuid().ToString()
+        { Start-Fixture } | Should -Throw '*existing deployment*'
+        $f.calls | Should -Be @('azd env get-values')
+        Test-Path $f.path | Should -BeFalse
+    }
+
+    It 'creates an owner-only journal for every receipt' {
+        Complete-Fixture
+        if ($IsWindows) {
+            $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            foreach ($item in @($f.path,"$($f.path)/intent.json","$($f.path)/attempt.json","$($f.path)/completion.json")) {
+                $rules = (Get-Acl -LiteralPath $item).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+                $rules.Count | Should -Be 1
+                $rules[0].IdentityReference | Should -Be $user
+            }
+        } else {
+            [int][IO.File]::GetUnixFileMode($f.path) | Should -Be 0x1c0 # 0700
+            foreach ($name in 'intent','attempt','completion') {
+                [int][IO.File]::GetUnixFileMode("$($f.path)/$name.json") | Should -Be 0x180 # 0600
+            }
+        }
+        { Save-VidProvisioningEvidence After -ArmAccessToken $arm } | Should -Throw
+    }
+
+    It 'excludes reused vault keys from site planning even if visible in group inventory' {
+        $f.reused = @('group','vault')
+        Complete-Fixture
+        $f.breakAt = "$vault/keys"
+        $f.fault = 'dependency'
+        $f.unrelated = "$vault/keys/unrelated"
+        $f.custody.noVaultConsumers = $false
+        $plan = Read-Plan
+        $plan.authorized | Should -BeFalse
+        $plan.eligibleIds | Should -Be @($site)
+        $plan.exclusions.id | Should -Contain $vault
+        $f.calls | Should -Contain $vault
+        $f.calls | Should -Not -Contain "$vault/keys"
+        $f.calls | Should -Contain "$site/customDomains"
+        $f.calls[-1] | Should -Be 'authorities'
+    }
+
+    It 'retains shared checks in a mixed group with <case>' -ForEach @(
+        @{case='vault authority'}, @{case='site linked origin'}, @{case='missing group member'},
+        @{case='group lock'}, @{case='site lock'}, @{case='incomplete site inventory'},
+        @{case='partial authority inventory'}, @{case='shared dependency'}, @{case='vault read refused'}
+    ) {
+        $f.reused = @('group','vault')
+        Complete-Fixture
+        $authority = @{
+            id='foreign'; didModel=@{did='did:web:external.test';linkedDomainUrls=@('https://external.test/')}
+            keyVaultMetadata=@{subscriptionId=$sub;resourceGroup='other';resourceName='other-vault'}
+        }
+        $f.authorities.value = @($authority)
+        switch ($case) {
+            'vault authority' { $authority.keyVaultMetadata.resourceName = 'vault'; $authority.keyVaultMetadata.resourceGroup = 'rg' }
+            'site linked origin' { $authority.didModel.linkedDomainUrls += 'https://sample.azurestaticapps.net/' }
+            'missing group member' { $f.breakAt = "$group/resources"; $f.fault = 'missing' }
+            'group lock' { $f.breakAt = "$group/providers/Microsoft.Authorization/locks"; $f.fault = 'dependency' }
+            'site lock' { $f.breakAt = "$site/providers/Microsoft.Authorization/locks"; $f.fault = 'dependency' }
+            'incomplete site inventory' { $f.breakAt = "$site/customDomains"; $f.fault = 'partial' }
+            'partial authority inventory' { $f.authorities.nextLink = 'https://foreign.invalid/' }
+            'shared dependency' { $f.custody.noSharedDependencies = $false }
+            'vault read refused' { $f.breakAt = $vault; $f.fault = 'denied' }
+        }
+        $out = [Collections.Generic.List[object]]::new()
+        { Read-Plan | ForEach-Object { $out.Add($_) } } | Should -Throw
+        $out.Count | Should -Be 0
+        $f.calls | Should -Not -Contain 'azd env set'
+    }
+
+    It 'still requires key inventory for an eligible vault in a mixed group' {
+        $f.reused = @('group','site')
+        Complete-Fixture
+        (Read-Plan).eligibleIds | Should -Be @($vault)
+        $f.calls | Should -Contain "$vault/keys"
+        $f.calls | Should -Not -Contain "$site/customDomains"
+        $f.breakAt = "$vault/keys"
+        $f.fault = 'dependency'
+        { Read-Plan } | Should -Throw '*Vault dependency*'
+    }
+
     It 'plans the two new children after independent creation and scoped complete readback' {
         Complete-Fixture
         $env:VERIFIED_ID_DOMAIN = 'ambient.example.test'

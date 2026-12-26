@@ -3,12 +3,24 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Import-VidAzdEnvironment {
-    param([string[]]$SelectedKeys)
+    param([string[]]$SelectedKeys, [switch]$PassThruProvenance)
     $values = & azd env get-values 2>$null
     if ($LASTEXITCODE -ne 0) {
         throw 'Unable to read the selected azd environment.'
     }
 
+    # Snapshot only the selected environment's markers and phase. Missing
+    # values must not survive a previous capture in this process.
+    $markers = @('VERIFIED_ID_ENVIRONMENT_INSTANCE','VERIFIED_ID_PROVISIONING_GENERATION',
+        'VERIFIED_ID_SITE_GENERATION','VERIFIED_ID_VAULT_GENERATION')
+    if ($PassThruProvenance) {
+        $snapshot = @{}
+        $snapshotKeys = $markers + @('VERIFIED_ID_PROVISIONING_STATUS',
+            'AZURE_ENV_NAME','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID')
+        foreach ($key in $markers + 'VERIFIED_ID_PROVISIONING_STATUS') {
+            [Environment]::SetEnvironmentVariable($key, $null)
+        }
+    }
     if ($SelectedKeys) {
         # Cleanup cannot inherit successful history or IDs from a different environment.
         foreach ($key in $SelectedKeys) { [Environment]::SetEnvironmentVariable($key, $null) }
@@ -30,7 +42,18 @@ function Import-VidAzdEnvironment {
         if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
             $value = $value.Substring(1, $value.Length - 2).Replace('\"', '"')
         }
+        if ($PassThruProvenance -and $name -in $snapshotKeys) {
+            if ($name -cne $name.ToUpperInvariant() -or $snapshot.ContainsKey($name)) {
+                throw 'Ambiguous selected provisioning state.'
+            }
+            $snapshot[$name] = $value
+        }
         Set-Item -Path "Env:$name" -Value $value
+    }
+    if ($PassThruProvenance) {
+        foreach ($key in $markers) {
+            if ($snapshot[$key]) { return $snapshot }
+        }
     }
 }
 

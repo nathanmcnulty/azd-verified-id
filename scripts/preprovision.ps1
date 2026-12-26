@@ -5,7 +5,7 @@ param()
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'VerifiedId.psm1') -Force -DisableNameChecking
 
-Import-VidAzdEnvironment
+$provenance = Import-VidAzdEnvironment -PassThruProvenance
 Assert-VidNoPendingAuthorityCreate
 Initialize-VidEnvironmentDefaults
 
@@ -44,9 +44,9 @@ if (-not $skipTenantBootstrap) {
 }
 
 $account = Get-VidVerifiedSubscription
-if ($env:VERIFIED_ID_ENVIRONMENT_INSTANCE -or $env:VERIFIED_ID_PROVISIONING_GENERATION -or $env:VERIFIED_ID_SITE_GENERATION -or $env:VERIFIED_ID_VAULT_GENERATION) {
+if ($provenance) {
     Import-Module (Join-Path $PSScriptRoot 'modules/VidCleanup.psm1') -Force
-    Register-VidProvisioningAttempt
+    Register-VidProvisioningAttempt -ExpectedProvenance $provenance
 }
 Write-VidStep 'Verified ID deployment preflight'
 Write-VidInfo "Tenant: $($account.tenantId)"
