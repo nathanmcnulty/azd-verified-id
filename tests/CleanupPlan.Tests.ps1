@@ -13,6 +13,55 @@ BeforeAll {
         return ConvertTo-SecureString "synthetic.$body.fixture" -AsPlainText -Force
     }
 
+    function Use-SwitchingAzd([int]$SwitchAfter, [string]$Fault = '') {
+        $f.active = 'test'
+        $f.alternate = @{AZURE_ENV_NAME='alternate'}
+        $f.switchAfter = $SwitchAfter
+        $f.stageFault = $Fault
+        $f.routes = [Collections.Generic.List[string]]::new()
+        $f.writes = [Collections.Generic.List[string]]::new()
+        & $environmentModule {
+            function script:azd {
+                $f = $script:fixture
+                $global:LASTEXITCODE = 0
+                $selector = [array]::IndexOf($args,'--environment')
+                $target = if ($selector -lt 0) { $f.active } else { $args[$selector+1] }
+                $map = if ($target -ceq 'test') { $f.values } else { $f.alternate }
+                $route = if ($selector -lt 0) { 'default' } else { $target }
+                $f.routes.Add("$($args[1]) $route")
+                if ($args[0] -cne 'env') { throw 'Unexpected azd operation.' }
+                if ($args[1] -ceq 'get-values') {
+                    if ($selector -ge 0 -and $f.writes.Count -eq 0) {
+                        switch ($f.stageFault) {
+                            'missing selection' { $global:LASTEXITCODE = 1; return }
+                            'case mismatch' { $map.AZURE_ENV_NAME = 'Test' }
+                            'missing name' { $map.Remove('AZURE_ENV_NAME') }
+                            'pending' { $map.VERIFIED_ID_AUTHORITY_CREATE_PENDING = 'pending' }
+                        }
+                    }
+                    foreach ($key in $map.Keys) { "$key=$($map[$key])" }
+                    if ($f.switchAfter -eq 0) { $f.active = 'alternate' }
+                    return
+                }
+                if ($args[1] -cne 'set') { throw 'Unexpected environment operation.' }
+                $f.writes.Add($args[2])
+                if ($f.writes.Count -eq $f.switchAfter) { $f.active = 'alternate' }
+                if ($f.stageFault -eq 'write failure' -and $f.writes.Count -eq 2) { $global:LASTEXITCODE = 1; return }
+                if ($f.stageFault -eq 'lost empty stamp' -and $f.writes.Count -eq 3) { return }
+                $map[$args[2]] = $args[-1]
+                if ($f.writes.Count -eq 2) {
+                    switch ($f.stageFault) {
+                        'pending during staging' { $map.VERIFIED_ID_AUTHORITY_CREATE_PENDING = 'pending' }
+                        'scope drift' { $map.VERIFIED_ID_DOMAIN = 'changed.example.test' }
+                        'marker drift' { $map.VERIFIED_ID_ENVIRONMENT_INSTANCE = 'changed' }
+                        'unexpected generation' { $map.VERIFIED_ID_PROVISIONING_GENERATION = 'foreign' }
+                    }
+                }
+                if ($f.stageFault -eq 'wrong last value' -and $f.writes.Count -eq 4) { $map[$args[2]] = 'wrong' }
+            }
+        }
+    }
+
     function Start-Fixture {
         $f.window | ConvertTo-Json -Depth 8 | Set-Content $f.windowPath
         $f.intent = Save-VidProvisioningEvidence -Phase Before -ArmAccessToken $arm -WindowPath $f.windowPath
@@ -261,9 +310,81 @@ Describe 'Prospective infrastructure-only ownership and read-only planning' {
         $env:VERIFIED_ID_PROVISIONING_STATUS | Should -BeNullOrEmpty
     }
 
+    It 'pins every staging read and write across a default switch after <count> writes' -ForEach @(
+        @{count=0}, @{count=1}, @{count=2}, @{count=3}
+    ) {
+        Use-SwitchingAzd $count
+        $f.reused = @('group','vault')
+        Start-Fixture
+        $f.active | Should -BeExactly 'alternate'
+        $f.alternate.Count | Should -Be 1
+        $f.routes[0] | Should -BeExactly 'get-values default'
+        @($f.routes -like '* default').Count | Should -Be 1
+        @($f.routes -notlike '* test').Count | Should -Be 1
+        $f.routes[-1] | Should -BeExactly 'get-values test'
+        $f.writes | Should -Be @('VERIFIED_ID_ENVIRONMENT_INSTANCE','VERIFIED_ID_SITE_GENERATION',
+            'VERIFIED_ID_VAULT_GENERATION','VERIFIED_ID_PROVISIONING_GENERATION')
+        $f.values.VERIFIED_ID_ENVIRONMENT_INSTANCE | Should -BeExactly $f.intent.instance
+        $f.values.VERIFIED_ID_PROVISIONING_GENERATION | Should -BeExactly $f.intent.generation
+        $f.values.VERIFIED_ID_SITE_GENERATION | Should -BeExactly $f.intent.generation
+        $f.values.ContainsKey('VERIFIED_ID_VAULT_GENERATION') | Should -BeTrue
+        $f.values.VERIFIED_ID_VAULT_GENERATION | Should -BeExactly ''
+    }
+
+    It 'refuses <fault> on the named read before any provider observation or staging' -ForEach @(
+        @{fault='missing selection'}, @{fault='case mismatch'}, @{fault='missing name'}, @{fault='pending'}
+    ) {
+        Use-SwitchingAzd 0 $fault
+        { Start-Fixture } | Should -Throw
+        $f.routes | Should -Be @('get-values default','get-values test')
+        $f.calls.Count | Should -Be 0
+        Test-Path $f.path | Should -BeFalse
+        $f.alternate.Count | Should -Be 1
+        if ($fault -eq 'pending') { $f.values.VERIFIED_ID_AUTHORITY_CREATE_PENDING | Should -BeExactly 'pending' }
+    }
+
+    It 'retains the intent and stops without fallback after <fault>' -ForEach @(
+        @{fault='write failure'; count=2}, @{fault='pending during staging'; count=2},
+        @{fault='scope drift'; count=2}, @{fault='marker drift'; count=2},
+        @{fault='unexpected generation'; count=2}, @{fault='lost empty stamp'; count=3},
+        @{fault='wrong last value'; count=4}
+    ) {
+        Use-SwitchingAzd 1 $fault
+        $f.reused = @('group','vault')
+        $env:AZURE_ENV_NAME = 'caller'
+        $env:VERIFIED_ID_SITE_GENERATION = 'caller-stamp'
+        $out = [Collections.Generic.List[object]]::new()
+        $f.window | ConvertTo-Json -Depth 8 | Set-Content $f.windowPath
+        { Save-VidProvisioningEvidence Before -ArmAccessToken $arm -WindowPath $f.windowPath |
+            ForEach-Object { $out.Add($_) } } | Should -Throw
+        $out.Count | Should -Be 0
+        $f.writes.Count | Should -Be $count
+        $f.alternate.Count | Should -Be 1
+        @($f.routes -notlike '* test').Count | Should -Be 1
+        Test-Path "$($f.path)/intent.json" | Should -BeTrue
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+        $env:AZURE_ENV_NAME | Should -BeExactly 'caller'
+        $env:VERIFIED_ID_SITE_GENERATION | Should -BeExactly 'caller-stamp'
+        if ($fault -eq 'pending during staging') { $f.values.VERIFIED_ID_AUTHORITY_CREATE_PENDING | Should -BeExactly 'pending' }
+        if ($fault -eq 'unexpected generation') { $f.values.VERIFIED_ID_PROVISIONING_GENERATION | Should -BeExactly 'foreign' }
+    }
+
+    It 'does not substitute absence for an explicitly staged empty reuse stamp' {
+        $f.reused = @('group','vault')
+        Start-Fixture
+        $f.values.Remove('VERIFIED_ID_VAULT_GENERATION')
+        { Register-VidProvisioningAttempt } | Should -Throw '*vault generation input*'
+        Test-Path "$($f.path)/attempt.json" | Should -BeFalse
+    }
+
     It 'captures into the selected environment without leaking generation into the caller' {
         $env:VERIFIED_ID_PROVISIONING_GENERATION = 'ambient'
+        $env:VERIFIED_ID_SITE_GENERATION = $null
+        $env:VERIFIED_ID_VAULT_GENERATION = ''
         Start-Fixture
+        Test-Path Env:VERIFIED_ID_SITE_GENERATION | Should -BeFalse
+        Test-Path Env:VERIFIED_ID_VAULT_GENERATION | Should -BeTrue
+        $env:VERIFIED_ID_VAULT_GENERATION | Should -BeExactly ''
         $env:VERIFIED_ID_PROVISIONING_GENERATION | Should -Be 'ambient'
         $f.values.VERIFIED_ID_PROVISIONING_GENERATION | Should -Be $f.intent.generation
     }

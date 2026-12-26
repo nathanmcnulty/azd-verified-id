@@ -245,6 +245,22 @@ function Assert-Window($Evidence, $Scope) {
         $Evidence.start -gt $now -or $Evidence.end -le $now) { throw 'Stale or malformed evidence window.' }
 }
 
+function Assert-StagingState($Scope, $Expected) {
+    Import-VidAzdEnvironment -SelectedKeys $script:selectedKeys -EnvironmentName $Scope.environment
+    $current = Resolve-SelectedScope -Before -Attempt
+    Assert-Scope $current $Scope
+    foreach ($key in 'VERIFIED_ID_ENVIRONMENT_INSTANCE','VERIFIED_ID_SITE_GENERATION',
+        'VERIFIED_ID_VAULT_GENERATION','VERIFIED_ID_PROVISIONING_GENERATION') {
+        $actual = [Environment]::GetEnvironmentVariable($key)
+        if ($Expected.ContainsKey($key)) {
+            # A reused child requires an explicitly staged empty value.
+            if ($null -eq $actual -or $actual -cne $Expected[$key]) { throw "Incomplete or conflicting staging for '$key'." }
+        } elseif (-not [string]::IsNullOrEmpty($actual)) {
+            throw "Unexpected provenance in the captured environment for '$key'."
+        }
+    }
+}
+
 function New-Provenance($Scope, $ArmAccessToken, $WindowPath) {
     $path = Get-JournalPath $Scope
     if (Test-Path -LiteralPath $path) { throw 'Preserve existing provenance. A second capture cannot replace it.' }
@@ -276,14 +292,22 @@ function New-Provenance($Scope, $ArmAccessToken, $WindowPath) {
     Assert-PrivateJournal $path -Create
     Write-Receipt "$path/intent.json" $intent
     if ('Unknown' -in $intent.resources.Values) { throw 'Unknown initial state. No generation can be staged.' }
-    Assert-Window $window $Scope
-    # These inputs are hints for conditional Bicep tags only. They confer no ownership.
-    Set-VidEnvironmentValue -Name VERIFIED_ID_ENVIRONMENT_INSTANCE -Value $intent.instance -Force
+    # Keep the generation last. A failed or incomplete stage retains the
+    # create-once intent and never switches to another environment or retries.
+    $inputs = [ordered]@{ VERIFIED_ID_ENVIRONMENT_INSTANCE = $intent.instance }
     foreach ($kind in 'site','vault') {
-        $stamp = if ($intent.resources[$kind] -eq 'NewCandidate') { $generation } else { '' }
-        Set-VidEnvironmentValue -Name "VERIFIED_ID_$($kind.ToUpperInvariant())_GENERATION" -Value $stamp -Force
+        $inputs["VERIFIED_ID_$($kind.ToUpperInvariant())_GENERATION"] = if ($intent.resources[$kind] -eq 'NewCandidate') { $generation } else { '' }
     }
-    Set-VidEnvironmentValue -Name VERIFIED_ID_PROVISIONING_GENERATION -Value $generation -Force
+    $inputs.VERIFIED_ID_PROVISIONING_GENERATION = $generation
+    $staged = @{}
+    foreach ($key in $inputs.Keys) {
+        Assert-StagingState $Scope $staged
+        Assert-Window $window $Scope
+        Set-VidProvenanceValue -EnvironmentName $Scope.environment -Name $key -Value $inputs[$key]
+        $staged[$key] = $inputs[$key]
+    }
+    Assert-StagingState $Scope $staged
+    Assert-Window $window $Scope
     return $intent
 }
 
@@ -314,7 +338,7 @@ function Read-Intent($Scope) {
             }
         }
         if ($kind -ne 'group') {
-            $stamp = Get-VidEnvironmentValue "VERIFIED_ID_$($kind.ToUpperInvariant())_GENERATION"
+            $stamp = [Environment]::GetEnvironmentVariable("VERIFIED_ID_$($kind.ToUpperInvariant())_GENERATION")
             $expected = if ($state -eq 'NewCandidate') { $intent.generation } else { '' }
             Assert-Text $stamp $expected "$kind generation input"
         }
@@ -438,6 +462,9 @@ function Save-VidProvisioningEvidence {
     Invoke-InLocalEnvironment {
         Import-VidAzdEnvironment -SelectedKeys $script:selectedKeys
         $scope = Resolve-SelectedScope -Before:($Phase -eq 'Before')
+        # Only the discovery read uses azd's selection. Verify that exact name
+        # and scope explicitly before relying on it for any initial observation.
+        if ($Phase -eq 'Before') { Assert-StagingState $scope @{} }
         $null = Get-VidVerifiedSubscription -SubscriptionId $scope.subscription -TenantId $scope.tenant
         Assert-ReadContext $scope $ArmAccessToken
         if ($Phase -eq 'Before') { return New-Provenance $scope $ArmAccessToken $WindowPath }
@@ -596,7 +623,9 @@ function Invoke-InLocalEnvironment([scriptblock]$Action) {
     foreach ($key in $script:selectedKeys) { $saved[$key] = [Environment]::GetEnvironmentVariable($key) }
     try { & $Action }
     finally {
-        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+        foreach ($key in $saved.Keys) {
+            [Environment]::SetEnvironmentVariable($key, ($saved[$key] ?? [NullString]::Value))
+        }
     }
 }
 

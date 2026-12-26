@@ -3,14 +3,24 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Import-VidAzdEnvironment {
-    param([string[]]$SelectedKeys, [switch]$PassThruProvenance)
-    $values = & azd env get-values 2>$null
+    param(
+        [string[]]$SelectedKeys,
+        [switch]$PassThruProvenance,
+        [ValidatePattern('\A[a-zA-Z0-9_-]{1,64}\z')][string]$EnvironmentName
+    )
+    if ($PSBoundParameters.ContainsKey('EnvironmentName')) {
+        $values = & azd env get-values --environment $EnvironmentName --no-prompt 2>$null
+        $env:AZURE_ENV_NAME = $null
+    } else {
+        $values = & azd env get-values 2>$null
+    }
     if ($LASTEXITCODE -ne 0) {
         throw 'Unable to read the selected azd environment.'
     }
 
     # Snapshot only the selected environment's markers and phase. Missing
-    # values must not survive a previous capture in this process.
+    # values must not survive a previous capture in this process. Use a
+    # null string because PowerShell converts $null to an empty string here.
     $markers = @('VERIFIED_ID_ENVIRONMENT_INSTANCE','VERIFIED_ID_PROVISIONING_GENERATION',
         'VERIFIED_ID_SITE_GENERATION','VERIFIED_ID_VAULT_GENERATION')
     if ($PassThruProvenance) {
@@ -18,12 +28,12 @@ function Import-VidAzdEnvironment {
         $snapshotKeys = $markers + @('VERIFIED_ID_PROVISIONING_STATUS',
             'AZURE_ENV_NAME','AZURE_SUBSCRIPTION_ID','AZURE_TENANT_ID')
         foreach ($key in $markers + 'VERIFIED_ID_PROVISIONING_STATUS') {
-            [Environment]::SetEnvironmentVariable($key, $null)
+            [Environment]::SetEnvironmentVariable($key, [NullString]::Value)
         }
     }
     if ($SelectedKeys) {
         # Cleanup cannot inherit successful history or IDs from a different environment.
-        foreach ($key in $SelectedKeys) { [Environment]::SetEnvironmentVariable($key, $null) }
+        foreach ($key in $SelectedKeys) { [Environment]::SetEnvironmentVariable($key, [NullString]::Value) }
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     }
     # Never borrow target IDs left in the process by a different environment.
@@ -50,6 +60,9 @@ function Import-VidAzdEnvironment {
         }
         Set-Item -Path "Env:$name" -Value $value
     }
+    if ($PSBoundParameters.ContainsKey('EnvironmentName') -and $env:AZURE_ENV_NAME -cne $EnvironmentName) {
+        throw 'Selected azd environment does not match the requested environment.'
+    }
     if ($PassThruProvenance) {
         foreach ($key in $markers) {
             if ($snapshot[$key]) { return $snapshot }
@@ -70,6 +83,19 @@ function Get-VidEnvironmentValue {
         return $Default
     }
     return $value
+}
+
+function Set-VidProvenanceValue {
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[a-zA-Z0-9_-]{1,64}\z')][string]$EnvironmentName,
+        [Parameter(Mandatory)][ValidateSet('VERIFIED_ID_ENVIRONMENT_INSTANCE','VERIFIED_ID_SITE_GENERATION',
+            'VERIFIED_ID_VAULT_GENERATION','VERIFIED_ID_PROVISIONING_GENERATION')][string]$Name,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Value
+    )
+
+    # Never use the mutable default or take an ambient value as proof of a write.
+    $null = & azd env set $Name --environment $EnvironmentName --no-prompt -- $Value 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Unable to stage '$Name' in the captured azd environment." }
 }
 
 function Set-VidEnvironmentValue {
