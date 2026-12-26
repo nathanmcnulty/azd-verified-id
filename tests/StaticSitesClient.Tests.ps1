@@ -5,13 +5,13 @@ BeforeAll {
 Describe 'Pinned StaticSitesClient acquisition' {
     It 'selects the reviewed build and hash for each supported platform' {
         $expected = @{
-            'win-x64' = '58bc6533b9cbdd1d9564d3f36625308f4b20ec5a0c51b093cb35e4bf61545f82'
-            'linux-x64' = 'f1a6771b0b72604fb1ce71c1f2462791394a418fa7c3638d771dbcf16f374687'
-            'osx-x64' = 'f2df9be13941c6570f9d16ec1e3c176f2e286c0155272323c0335705beb1e638'
+            'win-x64' = '0f48b9c6a238ee166eafe7dd9afec603a2b236f41625f4dd2b5a3e4117b6e602'
+            'linux-x64' = '38108a93c2f2386114379516cfd798a5498e7390a523e52e5affb566dfe16446'
+            'osx-x64' = '33996116208d0e39cec5ba559fcc63273b4f6463fd163265abd1b173767876b9'
         }
         foreach ($platform in $expected.Keys) {
             $release = Get-VidStaticSitesClientRelease -Platform $platform
-            $release.buildId | Should -BeExactly '689a6c1fe8fc32f40348cc41223a7e9d83dd43d2'
+            $release.buildId | Should -BeExactly '9c31012ec256eea5bd193b0ce58ab25c1d469209'
             $release.sha | Should -BeExactly $expected[$platform]
             $release.url | Should -Match "/downloads/$($release.buildId)/"
         }
@@ -31,7 +31,7 @@ Describe 'Pinned StaticSitesClient acquisition' {
         [IO.Directory]::CreateDirectory($releaseRoot) | Out-Null
         $binaryPath = Join-Path $releaseRoot 'StaticSitesClient.exe'
         'test cache bytes' | Set-Content -LiteralPath $binaryPath
-        Mock Get-FileHash { [pscustomobject]@{ Hash = '58bc6533b9cbdd1d9564d3f36625308f4b20ec5a0c51b093cb35e4bf61545f82' } } -ModuleName StaticWebApp
+        Mock Get-FileHash { [pscustomobject]@{ Hash = '0f48b9c6a238ee166eafe7dd9afec603a2b236f41625f4dd2b5a3e4117b6e602' } } -ModuleName StaticWebApp
         Mock Invoke-WebRequest { throw 'Network must not be used for a matching cache entry.' } -ModuleName StaticWebApp
 
         (Get-VidStaticSitesClient -Platform 'win-x64' -CacheRoot $cacheRoot) | Should -BeExactly $binaryPath
