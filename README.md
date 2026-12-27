@@ -147,3 +147,21 @@ Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Forc
 ~~~
 
 The validator records the selected runtime and test-module versions, checks syntax, builds Bicep and requires every registered test to pass. Missing Pester, empty suites, skipped, inconclusive or unexecuted cases fail validation. These offline checks do not prove deployment, DNS verification, issuance or presentation.
+
+## Local template upgrades
+
+From the initialized project's root, use the helper from a separate trusted
+Git checkout of the approved target. The checkout must have both version tags.
+Use versions that match the installed source and approved target.
+
+```powershell
+../upstream/scripts/Update-Solution.ps1 -Source ../upstream -From v0.1.0 -To v0.1.1
+```
+
+Review the preview and migration notes before repeating with `-Apply`.
+The helper updates project source and preserves `.azure/`, local reports,
+and GitHub workflows. Follow [Advanced configuration](docs/advanced-configuration.md) before
+any deployment or recovery operation. An installation without a verified
+source tag needs manual review.
+
+See [Release integrity](docs/release.md) for the verified update notice.

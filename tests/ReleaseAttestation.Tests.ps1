@@ -16,7 +16,7 @@ Describe 'Release attestation workflow boundaries' {
 
     It 'uploads and attests the same archive using only full action pins' {
         $actions = [regex]::Matches($script:releaseWorkflow, '(?m)^\s+uses: (\S+)')
-        $actions.Count | Should -Be 3
+        $actions.Count | Should -Be 5
         foreach ($action in $actions) {
             $action.Groups[1].Value | Should -Match '^actions/(checkout|upload-artifact|attest)@[a-f0-9]{40}$'
         }
@@ -24,6 +24,15 @@ Describe 'Release attestation workflow boundaries' {
         $script:releaseWorkflow | Should -Match '(?m)^          subject-path: \$\{\{ steps\.bundle\.outputs\.path \}\}'
         $script:releaseWorkflow.IndexOf('Generate SLSA provenance attestation') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Verify source provenance')
         $script:releaseWorkflow.IndexOf('Verify source provenance') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Upload verified source release bundle')
+    }
+
+    It 'attests and verifies a separate update notice without changing the source archive path' {
+        $script:releaseWorkflow | Should -Match 'subject-path: \$\{\{ steps\.notice\.outputs\.path \}\}'
+        $script:releaseWorkflow | Should -Match 'path: \$\{\{ steps\.notice\.outputs\.path \}\}'
+        $script:releaseWorkflow | Should -Match 'ATTESTATION_BUNDLE: \$\{\{ steps\.attest_notice\.outputs\.bundle-path \}\}'
+        $script:releaseWorkflow | Should -Match 'gh attestation verify "\$\{NOTICE\}" --bundle'
+        $script:releaseWorkflow.IndexOf('Upload verified source release bundle') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Prepare solution update notice')
+        $script:releaseWorkflow.IndexOf('Verify solution update notice provenance') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Upload verified solution update notice')
     }
 }
 

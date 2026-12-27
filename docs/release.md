@@ -36,3 +36,10 @@ asset and run the same verification against those downloaded bytes. Every
 additional published artifact needs provenance for its exact bytes.
 Keep deployment output, tenant configuration, credentials, and signing keys
 out of release assets.
+
+For a stable tag matching `azure.yaml` and containing release notes, the same
+workflow uploads a separate verified `azd-solution-update.json` artifact. Put the upgrade and migration
+notes in the approved tag annotation. If the maintainer approves attaching
+the notice, verify its exact bytes using the command above with
+`./azd-solution-update.json` as the subject. Use the same tag and source commit
+as the archive.
