@@ -96,7 +96,7 @@ The default deployment creates:
 - One `did:web` Verified ID authority
 - One Verified Employee credential enabled in My Account
 
-A temporary sign-in registration is used for administrator approval and deleted immediately afterward.
+Automated tenant setup uses a temporary delegated client for the separate Verified ID Admin API. Use [infrastructure-only deployment](docs/advanced-configuration.md#infrastructure-only-deployment) if you want to prepare Azure resources and administer Verified ID in the Entra admin center.
 
 ## Safe to Run Again
 
