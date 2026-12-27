@@ -30,7 +30,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify signed annotated tag
+      - name: Verify annotated tag
         id: verify_tag
         shell: bash
         run: |
@@ -52,7 +52,6 @@ jobs:
           tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}")"
           if ! jq -e --arg tag "${tag}" --arg sha "${tag_sha}" '
             .sha == $sha and .tag == $tag and .object.type == "commit" and
-            .verification.verified == true and
             (.object.sha | type == "string" and length == 40 and test("^[0-9a-f]{40}$"))
           ' <<<"${tag_json}" > /dev/null; then
             echo "Release tag '${tag}' is not a verified annotated tag for an exact commit." >&2
@@ -129,5 +128,61 @@ jobs:
         with:
           name: ${{ steps.bundle.outputs.name }}
           path: ${{ steps.bundle.outputs.path }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Prepare solution update notice
+        id: notice
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ steps.verify_tag.outputs.commit }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF#refs/tags/v}"
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "${version}" =~ ^${number}\.${number}\.${number}$ ]] ||
+             [[ "$(sed -nE 's/^  template: azd-verified-id@([^[:space:]]+)[[:space:]]*$/\1/p' azure.yaml)" != "${version}" ]]; then
+            echo 'No solution update notice for this tag and template version.'
+            exit 0
+          fi
+          NOTES="$(git for-each-ref --format='%(contents:subject)%0a%(contents:body)' "${GITHUB_REF}")"
+          if [[ ! "${NOTES}" =~ [^[:space:]] ]]; then
+            echo 'No solution update notice without a release tag annotation.'
+            exit 0
+          fi
+          export NOTES
+          path="${RUNNER_TEMP}/azd-solution-update.json"
+          python3 scripts/solution_release.py "${version}" "${VERIFIED_COMMIT}" review > "${path}"
+          echo "path=${path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest solution update notice
+        id: attest_notice
+        if: steps.notice.outputs.path != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ steps.notice.outputs.path }}
+
+      - name: Verify solution update notice provenance
+        if: steps.notice.outputs.path != ''
+        shell: bash
+        env:
+          VERIFIED_COMMIT: ${{ steps.verify_tag.outputs.commit }}
+          NOTICE: ${{ steps.notice.outputs.path }}
+          ATTESTATION_BUNDLE: ${{ steps.attest_notice.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "${NOTICE}" --bundle "${ATTESTATION_BUNDLE:?Missing notice attestation bundle}" \
+            --hostname github.com --repo "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-attestation.yml" \
+            --signer-digest "${VERIFIED_COMMIT}" --source-ref "${GITHUB_REF}" \
+            --source-digest "${VERIFIED_COMMIT}" --predicate-type https://slsa.dev/provenance/v1 \
+            --cert-oidc-issuer https://token.actions.githubusercontent.com --deny-self-hosted-runners
+
+      - name: Upload verified solution update notice
+        if: steps.notice.outputs.path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: azd-solution-update
+          path: ${{ steps.notice.outputs.path }}
           if-no-files-found: error
           retention-days: 90

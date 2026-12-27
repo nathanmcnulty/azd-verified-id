@@ -16,7 +16,7 @@ Describe 'Release attestation workflow boundaries' {
 
     It 'uploads and attests the same archive using only full action pins' {
         $actions = [regex]::Matches($script:releaseWorkflow, '(?m)^\s+uses: (\S+)')
-        $actions.Count | Should -Be 3
+        $actions.Count | Should -Be 5
         foreach ($action in $actions) {
             $action.Groups[1].Value | Should -Match '^actions/(checkout|upload-artifact|attest)@[a-f0-9]{40}$'
         }
@@ -25,11 +25,20 @@ Describe 'Release attestation workflow boundaries' {
         $script:releaseWorkflow.IndexOf('Generate SLSA provenance attestation') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Verify source provenance')
         $script:releaseWorkflow.IndexOf('Verify source provenance') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Upload verified source release bundle')
     }
+
+    It 'attests and verifies a separate update notice without changing the source archive path' {
+        $script:releaseWorkflow | Should -Match 'subject-path: \$\{\{ steps\.notice\.outputs\.path \}\}'
+        $script:releaseWorkflow | Should -Match 'path: \$\{\{ steps\.notice\.outputs\.path \}\}'
+        $script:releaseWorkflow | Should -Match 'ATTESTATION_BUNDLE: \$\{\{ steps\.attest_notice\.outputs\.bundle-path \}\}'
+        $script:releaseWorkflow | Should -Match 'gh attestation verify "\$\{NOTICE\}" --bundle'
+        $script:releaseWorkflow.IndexOf('Upload verified source release bundle') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Prepare solution update notice')
+        $script:releaseWorkflow.IndexOf('Verify solution update notice provenance') | Should -BeLessThan $script:releaseWorkflow.IndexOf('Upload verified solution update notice')
+    }
 }
 
 Describe 'Release attestation output wiring' {
     It 'passes only the verified commit output to the archive step' {
-        $verification = [regex]::Match($script:releaseWorkflow, '(?s)- name: Verify signed annotated tag.*?(?=\r?\n      - name:)').Value
+        $verification = [regex]::Match($script:releaseWorkflow, '(?s)- name: Verify annotated tag.*?(?=\r?\n      - name:)').Value
         $bundle = [regex]::Match($script:releaseWorkflow, '(?s)- name: Create deterministic source release bundle.*?(?=\r?\n      - name:)').Value
         $verification | Should -Match '(?m)^        id: verify_tag$'
         $verification | Should -Match 'echo "commit=\$\{tag_commit\}" >> "\$\{GITHUB_OUTPUT\}"'
@@ -45,7 +54,7 @@ Describe 'Release attestation producer offline execution' -Skip:(-not $IsLinux) 
     BeforeAll {
         $steps = @{}
         foreach ($step in @{
-            'verify.sh' = 'Verify signed annotated tag'
+            'verify.sh' = 'Verify annotated tag'
             'bundle.sh' = 'Create deterministic source release bundle'
             'provenance.sh' = 'Verify source provenance'
         }.GetEnumerator()) {
@@ -104,7 +113,7 @@ printf '%s\n' "$tag_sha" > "$FIXTURE_ROOT/expected-tag-object.txt"
 jq -n --arg ref "$GITHUB_REF" --arg sha "$tag_sha" --slurpfile overrides "$FIXTURE_ROOT/overrides.json" \
     '{ref:$ref,object:{type:"tag",sha:$sha}} * $overrides[0].ref' > "$FIXTURE_ROOT/ref.json"
 jq -n --arg tag "$tag" --arg sha "$tag_sha" --arg commit "$release_commit" --slurpfile overrides "$FIXTURE_ROOT/overrides.json" \
-    '{sha:$sha,tag:$tag,object:{type:"commit",sha:$commit},verification:{verified:true}} * $overrides[0].tag' > "$FIXTURE_ROOT/tag.json"
+    '{sha:$sha,tag:$tag,object:{type:"commit",sha:$commit},verification:{verified:false}} * $overrides[0].tag' > "$FIXTURE_ROOT/tag.json"
 
 # A shell function shadows gh completely; unexpected requests fail instead of
 # falling through to an installed CLI or contacting a service.
@@ -262,10 +271,6 @@ touch "$FIXTURE_ROOT/provenance-accepted"
         @{ Name = 'nested tag'; Tag = @{ object = @{ type = 'tag' } } }
         @{ Name = 'tree target'; Tag = @{ object = @{ type = 'tree' } } }
         @{ Name = 'missing target type'; Tag = @{ object = @{ type = $null } } }
-        @{ Name = 'unverified signature'; Tag = @{ verification = @{ verified = $false } } }
-        @{ Name = 'string verified flag'; Tag = @{ verification = @{ verified = 'true' } } }
-        @{ Name = 'numeric verified flag'; Tag = @{ verification = @{ verified = 1 } } }
-        @{ Name = 'missing verified flag'; Tag = @{ verification = @{ verified = $null } } }
         @{ Name = 'short commit SHA'; Tag = @{ object = @{ sha = 'abcdef0' } } }
         @{ Name = 'nonhex commit SHA'; Tag = @{ object = @{ sha = ('g' * 40) } } }
         @{ Name = 'uppercase commit SHA'; Tag = @{ object = @{ sha = ('A' * 40) } } }

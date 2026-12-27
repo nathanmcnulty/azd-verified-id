@@ -1,19 +1,19 @@
 {
   "version": "stable",
-  "buildId": "689a6c1fe8fc32f40348cc41223a7e9d83dd43d2",
-  "publishDate": "2026-05-21T04:21:14.7668998Z",
+  "buildId": "9c31012ec256eea5bd193b0ce58ab25c1d469209",
+  "publishDate": "2026-12-02T02:21:55.0437317Z",
   "files": {
     "linux-x64": {
-      "url": "https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/689a6c1fe8fc32f40348cc41223a7e9d83dd43d2/linux/StaticSitesClient",
-      "sha": "f1a6771b0b72604fb1ce71c1f2462791394a418fa7c3638d771dbcf16f374687"
+      "url": "https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/9c31012ec256eea5bd193b0ce58ab25c1d469209/linux/StaticSitesClient",
+      "sha": "38108a93c2f2386114379516cfd798a5498e7390a523e52e5affb566dfe16446"
     },
     "win-x64": {
-      "url": "https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/689a6c1fe8fc32f40348cc41223a7e9d83dd43d2/windows/StaticSitesClient.exe",
-      "sha": "58bc6533b9cbdd1d9564d3f36625308f4b20ec5a0c51b093cb35e4bf61545f82"
+      "url": "https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/9c31012ec256eea5bd193b0ce58ab25c1d469209/windows/StaticSitesClient.exe",
+      "sha": "0f48b9c6a238ee166eafe7dd9afec603a2b236f41625f4dd2b5a3e4117b6e602"
     },
     "osx-x64": {
-      "url": "https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/689a6c1fe8fc32f40348cc41223a7e9d83dd43d2/macOS/StaticSitesClient",
-      "sha": "f2df9be13941c6570f9d16ec1e3c176f2e286c0155272323c0335705beb1e638"
+      "url": "https://swalocaldeployv2-bndtgugjgqc3dhdx.b01.azurefd.net/downloads/9c31012ec256eea5bd193b0ce58ab25c1d469209/macOS/StaticSitesClient",
+      "sha": "33996116208d0e39cec5ba559fcc63273b4f6463fd163265abd1b173767876b9"
     }
   }
 }

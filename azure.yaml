@@ -2,7 +2,7 @@
 
 name: azd-verified-id
 metadata:
-  template: azd-verified-id@0.1.0
+  template: azd-verified-id@0.1.1
 infra:
   provider: bicep
   path: infra

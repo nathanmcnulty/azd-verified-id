@@ -60,7 +60,9 @@ These values are used only when a missing Verified Employee credential is create
 
 ## Authentication Options
 
-The default flow opens the system browser and uses the signed-in administrator as a login hint. One temporary application is created for each tenant operation and deleted after the operation completes.
+Tenant bootstrap, postprovision resume, and the optional tenant reset use the [Verified ID Admin API](https://learn.microsoft.com/en-us/entra/verified-id/admin-api#authentication) at `verifiedid.did.msidentity.com`. Microsoft documents a delegated token for the Verifiable Credentials Service Admin resource with scope `6a8b4b39-c021-437c-b060-5a14a3fd65f3/full_access` and an administrator with the Authentication Policy Administrator role. The stock Azure CLI, azd, and Microsoft Graph PowerShell sign-ins do not provide a documented path to acquire that permission for their default application identities. The Graph token used for directory operations has a different audience.
+
+The template creates a temporary delegated client for that operation, opens the system browser with the signed-in administrator as the login hint, and attempts to remove the temporary grant and objects when the operation ends. The separate [Verified ID Request Service](https://learn.microsoft.com/en-us/entra/verified-id/get-started-request-api) has its own permissions for workloads that issue or verify credentials.
 
 If the local browser callback is unavailable, resolve the normal operating-system or browser authentication issue before retrying. This template does not use device-code authentication.
 
@@ -70,14 +72,14 @@ For least privilege, separate the authorities: the feature operator needs Authen
 
 ## Infrastructure-Only Deployment
 
-To create Azure resources without onboarding or changing the Verified ID tenant:
+To prepare the Azure resources without creating the temporary client or running Verified ID tenant setup:
 
 ```powershell
 azd env set VERIFIED_ID_SKIP_TENANT_BOOTSTRAP true
 azd up
 ```
 
-Set the value back to `false` before running tenant setup.
+For manual administration, follow Microsoft’s [advanced setup in the Entra admin center](https://learn.microsoft.com/en-us/entra/verified-id/verifiable-credentials-configure-tenant). The infrastructure-only run does not onboard the tenant, create an authority or credential, or enable My Account. Set the value back to `false` only when you intend to run the template’s automated tenant setup.
 
 If a prior interrupted bootstrap left temporary administration object IDs, preprovision stops before starting another tenant bootstrap. Review the selected tenant and run `./scripts/Remove-OrphanedAdminApplication.ps1 -ExpectedTenantId <tenant-guid>` as a separate confirmed recovery action. The cleanup uses only recorded exact IDs and requires the tenant recorded with those IDs to match the selected azd and Azure CLI tenant. Older records without a tenant binding require manual exact-ID review and removal; the script will refuse to guess their tenant.
 
