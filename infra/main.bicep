@@ -103,9 +103,17 @@ param keyVaultExists string = 'false'
 @description('Whether the Static Web App already exists. Existing sites are referenced without replacing provider-managed properties.')
 param staticWebAppExists string = 'false'
 
+@description('Prospective creation generation for a new site only.')
+param siteGeneration string = ''
+
+@description('Prospective creation generation for a new vault only.')
+param vaultGeneration string = ''
+
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, resourceGroupName))
 var purgeProtectionEnabled = enablePurgeProtection == 'true'
 var createKeyVault = keyVaultExists != 'true'
+var stampVault = createKeyVault && !empty(vaultGeneration)
+var stampSite = staticWebAppExists == 'false' && !empty(siteGeneration)
 var tags = {
   'azd-env-name': environmentName
   'managed-by': 'azd'
@@ -119,7 +127,7 @@ resource resourceGroup 'Microsoft.Resources/resourceGroups@2024-03-01' = {
 }
 
 module keyVault './modules/key-vault.bicep' = {
-  name: 'key-vault-${resourceToken}'
+  name: stampVault ? 'vid-vault-${vaultGeneration}' : 'key-vault-${resourceToken}'
   scope: resourceGroup
   params: {
     name: keyVaultName
@@ -129,18 +137,18 @@ module keyVault './modules/key-vault.bicep' = {
     enablePurgeProtection: purgeProtectionEnabled
     deployerObjectId: deployerObjectId
     createVault: createKeyVault
-    tags: tags
+    tags: stampVault ? union(tags, { 'vid-generation': vaultGeneration }) : tags
   }
 }
 
 module staticWebApp './modules/static-web-app.bicep' = {
-  name: 'static-web-app-${resourceToken}'
+  name: stampSite ? 'vid-site-${siteGeneration}' : 'static-web-app-${resourceToken}'
   scope: resourceGroup
   params: {
     name: staticWebAppName
     location: staticWebAppLocation
     createSite: staticWebAppExists != 'true'
-    tags: tags
+    tags: stampSite ? union(tags, { 'vid-generation': siteGeneration }) : tags
   }
 }
 

@@ -2,6 +2,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
+
 function Write-VidStep {
     param([Parameter(Mandatory)][string]$Message)
     Write-Host ""
@@ -146,12 +148,15 @@ function Invoke-VidRestMethod {
         [hashtable]$Headers = @{},
         [AllowNull()][object]$Body,
         [ValidateRange(1, 10)][int]$MaxAttempts = 4,
+        [switch]$Inventory,
         [switch]$NoRetry
     )
 
     $attempt = 0
     while ($true) {
         $attempt++
+        # Recheck even after a retry delay, before each Graph or Admin API write.
+        if ($Method -ne 'GET') { $null = Get-VidVerifiedSubscription }
         try {
             $parameters = @{
                 Method = $Method
@@ -164,6 +169,7 @@ function Invoke-VidRestMethod {
                 $parameters.ContentType = 'application/json'
                 $parameters.Body = $Body | ConvertTo-Json -Depth 50 -Compress
             }
+            if ($Inventory) { return Invoke-InventoryGet -Parameters $parameters }
             return Invoke-RestMethod @parameters
         } catch {
             $statusCode = Get-VidHttpStatusCode -ErrorRecord $_

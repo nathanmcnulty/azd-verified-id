@@ -2,6 +2,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
+
 $script:VerifiedIdBaseUri = 'https://verifiedid.did.msidentity.com'
 
 function Invoke-VidAdminRequest {
@@ -18,6 +20,7 @@ function Invoke-VidAdminRequest {
         Uri = "$($script:VerifiedIdBaseUri)$Path"
         Headers = @{ Authorization = "Bearer $AccessToken" }
         NoRetry = $NoRetry
+        Inventory = $Method -eq 'GET' -and $Path -match '/(authorities|contracts)$'
     }
     if ($PSBoundParameters.ContainsKey('Body')) { $parameters.Body = $Body }
     return Invoke-VidRestMethod @parameters
@@ -35,10 +38,7 @@ function Invoke-VidAdminOperation {
 function Get-VidAuthorities {
     param([Parameter(Mandatory)][string]$AccessToken)
     $result = Invoke-VidAdminRequest -Method GET -Path '/v1.0/verifiableCredentials/authorities' -AccessToken $AccessToken
-    if ($null -eq $result) { return @() }
-    if ($null -ne $result.PSObject.Properties['value']) { return @($result.value) }
-    if ($result -is [Array]) { return @($result) }
-    return @()
+    Get-CompleteInventory -Response $result -Kind Authority
 }
 
 function Find-VidAuthority {
@@ -49,25 +49,28 @@ function Find-VidAuthority {
     )
 
     $expectedDid = "did:web:$Hostname"
-    $expectedOrigins = @("https://$Hostname", "https://$Hostname/")
+    $origin = "https://$Hostname"
     if (-not [string]::IsNullOrWhiteSpace($AuthorityId)) {
-        $byId = @($Authorities | Where-Object { $_.id -eq $AuthorityId })
-        if ($byId.Count -gt 1) { throw "Multiple authorities returned the persisted ID '$AuthorityId'." }
-        if ($byId.Count -eq 1) {
-            $linkedDomains = @($byId[0].didModel.linkedDomainUrls)
-            if ($byId[0].didModel.did -ne $expectedDid -or @($linkedDomains | Where-Object { $_ -in $expectedOrigins }).Count -eq 0) {
-                throw "Persisted authority '$AuthorityId' does not match $expectedDid."
-            }
-            return $byId[0]
+        $Authorities = @($Authorities | Where-Object {
+            $_.id -is [string] -and [string]::Equals($_.id, $AuthorityId, [StringComparison]::Ordinal)
+        })
+        if ($Authorities.Count -gt 1) { throw "Multiple authorities returned the persisted ID '$AuthorityId'." }
+        if ($Authorities.Count -eq 0) {
+            throw "Persisted authority '$AuthorityId' was not returned by Verified ID. Refusing to bind to a replacement authority."
         }
-        throw "Persisted authority '$AuthorityId' was not returned by Verified ID. Refusing to bind to a replacement authority."
     }
 
     $authorityMatches = @($Authorities | Where-Object {
         if ($null -eq $_ -or $null -eq $_.PSObject.Properties['didModel']) { return $false }
-        $linkedDomains = @($_.didModel.linkedDomainUrls)
-        $_.didModel.did -eq $expectedDid -and @($linkedDomains | Where-Object { $_ -in $expectedOrigins }).Count -gt 0
+        $model = $_.didModel
+        $model.did -is [string] -and [string]::Equals($model.did, $expectedDid, [StringComparison]::Ordinal) -and
+            @($model.linkedDomainUrls | Where-Object {
+                $_ -is [string] -and (
+                    [string]::Equals($_, $origin, [StringComparison]::OrdinalIgnoreCase) -or
+                    [string]::Equals($_, "$origin/", [StringComparison]::OrdinalIgnoreCase))
+            }).Count -gt 0
     })
+    if ($AuthorityId -and $authorityMatches.Count -eq 0) { throw "Persisted authority '$AuthorityId' does not match $expectedDid." }
     if ($authorityMatches.Count -gt 1) { throw "Multiple Verified ID authorities match '$Hostname'. Refusing an ambiguous deployment." }
     if ($authorityMatches.Count -eq 1) { return $authorityMatches[0] }
     return $null
@@ -103,7 +106,8 @@ function Add-VidKeyVaultAccessPolicy {
             }
         } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $bodyPath -Encoding utf8NoBOM
 
-        $result = & az rest --method put --url $uri --body "@$bodyPath" --output none 2>&1
+        $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId -TenantId $TenantId
+        $result = & az rest --method put --subscription $SubscriptionId --url $uri --body "@$bodyPath" --output none 2>&1
         if ($LASTEXITCODE -ne 0) { throw "Unable to add Key Vault policy for '$ObjectId': $($result -join ' ')" }
     } finally {
         Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
@@ -158,16 +162,34 @@ function Assert-VidAuthorityVault {
 
 function Wait-VidAuthority {
     param(
-        [Parameter(Mandatory)][string]$AuthorityId,
-        [Parameter(Mandatory)][string]$AccessToken
+        [AllowEmptyString()][string]$AuthorityId = '',
+        [Parameter(Mandatory)][string]$AccessToken,
+        [string]$Hostname
     )
 
+    if (-not $AuthorityId -and -not $Hostname) { throw 'An authority ID or hostname is required.' }
     for ($attempt = 1; $attempt -le 18; $attempt++) {
-        $authority = @(Get-VidAuthorities -AccessToken $AccessToken | Where-Object { $_.id -eq $AuthorityId })[0]
-        if ($null -ne $authority) { return $authority }
-        Start-Sleep -Seconds ([Math]::Min(20, $attempt + 2))
+        $inventory = @(Get-VidAuthorities -AccessToken $AccessToken)
+        if ($AuthorityId) {
+            $byId = @($inventory | Where-Object { $_.id -ceq $AuthorityId })
+            if ($byId.Count -gt 1) { throw 'Multiple authorities returned the created ID.' }
+            if ($byId.Count -eq 1) {
+                if (-not $Hostname) { return $byId[0] }
+                return Find-VidAuthority -Authorities $inventory -Hostname $Hostname -AuthorityId $AuthorityId
+            }
+        } else {
+            $authority = Find-VidAuthority -Authorities $inventory -Hostname $Hostname
+            if ($null -ne $authority) { return $authority }
+        }
+        if ($attempt -lt 18) { Start-Sleep -Seconds ([Math]::Min(20, $attempt + 2)) }
     }
-    throw "Authority '$AuthorityId' did not become available within the expected time."
+    throw 'Authority creation could not be confirmed. Reconcile the pending create before retrying.'
+}
+
+function Assert-VidNoPendingAuthorityCreate {
+    if (Get-VidEnvironmentValue -Name 'VERIFIED_ID_AUTHORITY_CREATE_PENDING') {
+        throw 'Reconcile the pending authority create before proceeding. Do not replay the request.'
+    }
 }
 
 function Get-VidDocuments {
@@ -222,9 +244,10 @@ function Get-VidVerifiedEmployeeContract {
     $result = Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
         Method = 'GET'; Path = "/v1.0/verifiableCredentials/authorities/$AuthorityId/contracts"; AccessToken = $AccessToken
     }
-    $contracts = if ($null -ne $result -and $null -ne $result.PSObject.Properties['value']) { @($result.value) } elseif ($result -is [Array]) { @($result) } else { @() }
+    $contracts = @(Get-CompleteInventory -Response $result -Kind Contract)
     $contractMatches = @($contracts | Where-Object {
-        $_.name -eq 'VerifiedEmployee' -or @($_.rules.vc.type) -contains 'VerifiedEmployee'
+        ($null -ne $_.PSObject.Properties['name'] -and $_.name -eq 'VerifiedEmployee') -or
+            @($_.rules.vc.type) -contains 'VerifiedEmployee'
     })
     if ($contractMatches.Count -gt 1) { throw 'Multiple VerifiedEmployee contracts were returned for this authority.' }
     if ($contractMatches.Count -eq 1) { return $contractMatches[0] }
@@ -359,18 +382,28 @@ function Initialize-VidTenant {
         [AllowEmptyString()][string]$PersistedContractId = ''
     )
 
+    Assert-VidNoPendingAuthorityCreate
+    $null = Get-VidVerifiedSubscription -SubscriptionId $SubscriptionId -TenantId $TenantId
     $origin = "https://$Hostname/"
-    $authorities = Get-VidAuthorities -AccessToken $AccessToken
+    $authorities = @(Get-VidAuthorities -AccessToken $AccessToken)
     $authority = Find-VidAuthority -Authorities $authorities -Hostname $Hostname -AuthorityId $PersistedAuthorityId
     if ($null -ne $authority) {
         Assert-VidAuthorityVault -Authority $authority -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -VaultName $VaultName
     }
 
+    $needsCreate = $null -eq $authority
+    if ($needsCreate) {
+        foreach ($entry in $authorities) {
+            if ($entry.didModel.did -eq "did:web:$Hostname") {
+                throw 'Incomplete or conflicting authority inventory. Reconcile before creating an authority.'
+            }
+        }
+    }
     $onboarding = Invoke-VidAdminRequest -Method POST -Path '/v1.0/verifiableCredentials/onboard' -AccessToken $AccessToken
     Set-VidServicePolicies -Onboarding $onboarding -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName `
         -VaultName $VaultName -TenantId $TenantId
 
-    if ($null -eq $authority) {
+    if ($needsCreate) {
         $payload = @{
             name = $DisplayName
             linkedDomainUrl = $origin
@@ -382,28 +415,37 @@ function Initialize-VidTenant {
                 resourceUrl = "https://$VaultName.vault.azure.net/"
             }
         }
-        for ($attempt = 1; $attempt -le 12; $attempt++) {
-            try {
-                $authority = Invoke-VidAdminRequest -Method POST -Path '/v1.0/verifiableCredentials/authorities' `
-                    -AccessToken $AccessToken -Body $payload -NoRetry
-                break
-            } catch {
-                $authority = Find-VidAuthority -Authorities (Get-VidAuthorities -AccessToken $AccessToken) -Hostname $Hostname
-                if ($null -ne $authority) { break }
-                $detail = Get-VidHttpErrorText -ErrorRecord $_
-                if ($attempt -ge 12 -or $detail -notmatch 'keyVaultOperationForbidden|KeyVault server failed|Forbidden|issuer') { throw }
-                Start-Sleep -Seconds ([Math]::Min(30, 5 + ($attempt * 2)))
-            }
+        # Record intent before sending. Empty inventory after interruption cannot prove absence.
+        Set-VidEnvironmentValue -Name 'VERIFIED_ID_AUTHORITY_CREATE_PENDING' -Value "did:web:$Hostname" -Force
+        $created = $null
+        try {
+            $created = Invoke-VidAdminRequest -Method POST -Path '/v1.0/verifiableCredentials/authorities' `
+                -AccessToken $AccessToken -Body $payload -NoRetry
+        } catch {
+            Write-Warning 'Authority create outcome unknown. Checking inventory without replaying the request.'
         }
-        if ($null -eq $authority) { throw "Verified ID authority for '$Hostname' was not created." }
-        $authority = Wait-VidAuthority -AuthorityId $authority.id -AccessToken $AccessToken
+        $createdId = ''
+        if ($null -ne $created -and $null -ne $created.PSObject.Properties['id'] -and
+            $created.id -is [string] -and -not [string]::IsNullOrWhiteSpace($created.id)) {
+            $createdId = $created.id
+        }
+        $authority = Wait-VidAuthority -AuthorityId $createdId -Hostname $Hostname -AccessToken $AccessToken
+        Assert-VidAuthorityVault -Authority $authority -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -VaultName $VaultName
     }
 
-    Assert-VidAuthorityVault -Authority $authority -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -VaultName $VaultName
+    if ($authority.id -isnot [string] -or $authority.id -notmatch '^[a-zA-Z0-9-]{1,128}$') {
+        throw 'Invalid authority ID. Reconcile before proceeding.'
+    }
+    if ($needsCreate -and -not $createdId) {
+        throw 'Matching authority observed without a confirmed create ID. Reconcile ownership and signing material before continuing.'
+    }
+    Set-VidEnvironmentValue -Name 'VERIFIED_ID_AUTHORITY_ID' -Value $authority.id
+    if ($needsCreate) {
+        Set-VidEnvironmentValue -Name 'VERIFIED_ID_AUTHORITY_CREATE_PENDING' -Value ''
+    }
     $documents = Get-VidDocuments -AuthorityId $authority.id -Origin $origin -AccessToken $AccessToken
     $contract = Get-VidVerifiedEmployeeContract -AuthorityId $authority.id -AccessToken $AccessToken -ContractId $PersistedContractId
 
-    Set-VidEnvironmentValue -Name 'VERIFIED_ID_AUTHORITY_ID' -Value $authority.id
     Set-VidEnvironmentValue -Name 'VERIFIED_ID_DID' -Value $authority.didModel.did
     Set-VidEnvironmentValue -Name 'VERIFIED_ID_TENANT_STATUS' -Value 'AuthorityReady'
     if ($null -ne $contract) {
@@ -427,6 +469,8 @@ function Invoke-VidTenantOptOut {
         [AllowNull()][scriptblock]$DelayInvoker
     )
 
+    # Retain the injected protocol fixture only. Never send a live tenant reset.
+    if ($null -eq $RequestInvoker) { throw 'Tenant-wide opt-out is disabled.' }
     $myAccountPath = '/v1.0/verifiableCredentials/organizationSettings/myAccount'
     Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
         Method = 'POST'; Path = $myAccountPath; AccessToken = $AccessToken
@@ -447,22 +491,11 @@ function Invoke-VidTenantOptOut {
     } | Out-Null
 
     for ($attempt = 1; $attempt -le $MaxPollAttempts; $attempt++) {
-        try {
-            $result = Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
-                Method = 'GET'; Path = '/v1.0/verifiableCredentials/authorities'; AccessToken = $AccessToken; NoRetry = $true
-            }
-            $authorities = @(if ($null -eq $result) {
-                @()
-            } elseif ($null -ne $result.PSObject.Properties['value']) {
-                $result.value
-            } elseif ($result -is [Array]) {
-                $result
-            })
-            if ($authorities.Count -eq 0) { return }
-        } catch {
-            if ((Get-VidHttpStatusCode -ErrorRecord $_) -in @(404, 410)) { return }
-            throw
+        $result = Invoke-VidAdminOperation -Invoker $RequestInvoker -Parameters @{
+            Method = 'GET'; Path = '/v1.0/verifiableCredentials/authorities'; AccessToken = $AccessToken; NoRetry = $true
         }
+        $authorities = @(Get-CompleteInventory -Response $result -Kind Presence)
+        if ($authorities.Count -eq 0) { return }
         if ($attempt -lt $MaxPollAttempts) {
             if ($null -ne $DelayInvoker) { & $DelayInvoker 5 } else { Start-Sleep -Seconds 5 }
         }
@@ -490,15 +523,15 @@ function Invoke-VidWellKnownValidation {
     }
     $assertAuthority = {
         param([object]$Authority)
-        $returnedId = Get-VidObjectProperty -InputObject $Authority -Name 'id' -Default ''
-        $didModel = Get-VidObjectProperty -InputObject $Authority -Name 'didModel'
-        $returnedDid = Get-VidObjectProperty -InputObject $didModel -Name 'did' -Default ''
-        if ($returnedId -ne $AuthorityId -or $returnedDid -ne $ExpectedDid) {
+        if ($Authority.id -isnot [string] -or -not [string]::Equals($Authority.id, $AuthorityId, [StringComparison]::Ordinal) -or
+            $Authority.didModel.did -isnot [string] -or -not [string]::Equals($Authority.didModel.did, $ExpectedDid, [StringComparison]::Ordinal)) {
             throw "Verified ID returned an unexpected authority while validating '$ExpectedDid'."
         }
-        $didDocumentStatus = Get-VidObjectProperty -InputObject $didModel -Name 'didDocumentStatus' -Default ''
-        $linkedDomainsVerified = Get-VidObjectProperty -InputObject $Authority -Name 'linkedDomainsVerified' -Default $false
-        return $didDocumentStatus -eq 'published' -and $linkedDomainsVerified -eq $true
+        $status = $Authority.didModel.PSObject.Properties['didDocumentStatus']
+        # Inspect the property directly so a single-element array cannot unwrap to true.
+        $verification = $Authority.PSObject.Properties['linkedDomainsVerified']
+        return $null -ne $status -and $status.Value -is [string] -and $status.Value -eq 'published' -and
+            $null -ne $verification -and $verification.Value -is [bool] -and $verification.Value
     }
 
     $authority = & $getAuthority

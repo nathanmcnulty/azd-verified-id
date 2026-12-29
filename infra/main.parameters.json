@@ -68,6 +68,12 @@
     "deployerObjectId": {
       "value": "${VERIFIED_ID_DEPLOYER_OBJECT_ID}"
     },
+    "siteGeneration": {
+      "value": "${VERIFIED_ID_SITE_GENERATION}"
+    },
+    "vaultGeneration": {
+      "value": "${VERIFIED_ID_VAULT_GENERATION}"
+    },
     "keyVaultExists": {
       "value": "${VERIFIED_ID_KEY_VAULT_EXISTS}"
     },

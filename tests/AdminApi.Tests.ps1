@@ -257,3 +257,49 @@ Describe 'Tenant opt-out behavior' {
         @($requests | Where-Object Path -EQ '/v1.0/verifiableCredentials/optout').Count | Should -Be 0
     }
 }
+
+Describe 'Complete inventory required for absence' {
+    It 'recognizes an existing scalar contract type on a complete page' {
+        $invoker = {
+            param($request)
+            if ($request.Method -ne 'GET') { throw 'Unexpected write' }
+            [pscustomobject]@{ value = @([pscustomobject]@{ id = 'existing'; rules = @{ vc = @{ type = 'VerifiedEmployee' } } }) }
+        }
+        (New-VidVerifiedEmployeeContract -AuthorityId authority -AccessToken fixture -Rules @{} -Display @{} -RequestInvoker $invoker).id |
+            Should -Be 'existing'
+    }
+    It 'does not create a credential on an incomplete contract page' {
+        $calls = [Collections.Generic.List[string]]::new()
+        $invoker = {
+            param($request)
+            $calls.Add($request.Method)
+            [pscustomobject]@{ value = @(); nextLink = 'next' }
+        }.GetNewClosure()
+        { New-VidVerifiedEmployeeContract -AuthorityId authority -AccessToken fixture -Rules @{} -Display @{} -RequestInvoker $invoker } | Should -Throw '*inventory*'
+        ($calls -join ',') | Should -Be 'GET'
+    }
+    It 'does not confirm absence on <case>' -ForEach @(
+        @{ case = 'empty first page'; response = [pscustomobject]@{ value = @(); '@odata.nextLink' = 'next' } }
+        @{ case = 'null'; response = $null }
+        @{ case = 'invalid shape'; response = [pscustomobject]@{ value = '' } }
+        @{ case = 'error'; response = [pscustomobject]@{ value = @(); error = 'failed' } }
+    ) {
+        $invoker = {
+            param($request)
+            if ($request.Method -eq 'POST') { return }
+            if ($request.Path -like '*/myAccount') { return [pscustomobject]@{ contractIdsEnabled = @() } }
+            return $response
+        }.GetNewClosure()
+        { Invoke-VidTenantOptOut -AccessToken fixture -RequestInvoker $invoker -DelayInvoker {} -MaxPollAttempts 1 } | Should -Throw '*inventory*'
+    }
+    It 'does not convert a failed inventory GET into confirmation' {
+        Mock Get-VidHttpStatusCode -ModuleName VerifiedIdAdmin { 404 }
+        $invoker = {
+            param($request)
+            if ($request.Method -eq 'POST') { return }
+            if ($request.Path -like '*/myAccount') { return [pscustomobject]@{ contractIdsEnabled = @() } }
+            throw 'Inventory unavailable'
+        }
+        { Invoke-VidTenantOptOut -AccessToken fixture -RequestInvoker $invoker -DelayInvoker {} } | Should -Throw '*Inventory unavailable*'
+    }
+}

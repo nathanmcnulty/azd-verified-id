@@ -29,6 +29,14 @@ Describe 'Read-only setup status' {
                 }
             }
         }
+        It 'keeps authority pending when a matching first page has a continuation' {
+            Mock Invoke-VidStatusGet {
+                [pscustomobject]@{ value = @($script:authority); '@odata.nextLink' = 'https://inventory.example.test/page2' }
+            } -ParameterFilter { $Uri.AbsolutePath -eq '/v1.0/verifiableCredentials/authorities' }
+            $result = Get-VerifiedIdSetupStatus @target -AdminAccessToken $adminFixtureToken
+            ($result.gates | Where-Object name -eq 'authority').state | Should -Be 'Pending'
+            Should -Invoke Invoke-VidStatusGet -Times 0 -Exactly -ParameterFilter { $Uri.AbsolutePath -match '/contracts' }
+        }
         It 'reports independently ready configuration while issuance and presentation remain pending; receipts contain no returned material' {
             $result = Get-VerifiedIdSetupStatus @target -AdminAccessToken $adminFixtureToken
             $result.configurationReady | Should -BeTrue
@@ -261,7 +269,9 @@ Describe 'Closed GET transport' {
     InModuleScope VerifiedIdStatus {
         BeforeEach { Mock Invoke-RestMethod { @{ id = 'fixture' } }; $fixtureToken = ConvertTo-SecureString 'fixture' -AsPlainText -Force }
         It 'uses GET with no redirects and bearer authentication only on the exact admin origin' {
-            Invoke-VidStatusGet -Uri 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities' -AdminAccessToken $fixtureToken
+            # The mock supplies no status or headers, so the collection cannot prove completeness.
+            { Invoke-VidStatusGet -Uri 'https://verifiedid.did.msidentity.com/v1.0/verifiableCredentials/authorities' -AdminAccessToken $fixtureToken } |
+                Should -Throw '*inventory HTTP response*'
             Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'Get' -and $MaximumRedirection -eq 0 -and $Authentication -eq 'Bearer' -and $Token -eq $fixtureToken }
         }
         It 'uses unauthenticated GET for the selected public origin' {

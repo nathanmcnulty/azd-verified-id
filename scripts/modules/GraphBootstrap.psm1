@@ -20,7 +20,7 @@ function Get-VidGraphAccessToken {
 
     $azResult = & az account get-access-token --tenant $TenantId.Guid --resource-type ms-graph --output json 2>&1
     if ($LASTEXITCODE -ne 0) {
-        throw "Unable to acquire a Microsoft Graph token from azd or Azure CLI. $($azResult -join ' ')"
+        throw 'Unable to acquire a Microsoft Graph token from azd or Azure CLI.'
     }
     $token = ($azResult | ConvertFrom-Json).accessToken
     Assert-VidGraphTokenTenant -Token $token -TenantId $TenantId
@@ -41,13 +41,12 @@ function Assert-VidGraphTokenTenant {
     param([Parameter(Mandatory)][string]$Token, [Parameter(Mandatory)][guid]$TenantId)
 
     $payload = Get-VidJwtPayload -Token $Token
-    $tokenTenant = if ($payload.PSObject.Properties['tid']) { [string]$payload.tid } else { '' }
-    $scopeClaim = if ($payload.PSObject.Properties['scp']) { [string]$payload.scp } else { '' }
-    $objectId = if ($payload.PSObject.Properties['oid']) { [string]$payload.oid } else { '' }
-    if ($tokenTenant -ne $TenantId.Guid) {
+    if ($null -eq $payload.PSObject.Properties['tid'] -or $payload.tid -isnot [string] -or -not [string]::Equals($payload.tid, $TenantId.Guid, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Microsoft Graph token tenant does not match the selected Azure tenant.'
     }
-    if ([string]::IsNullOrWhiteSpace($scopeClaim) -or [string]::IsNullOrWhiteSpace($objectId)) {
+    if (($null -ne $payload.PSObject.Properties['idtyp'] -and $payload.idtyp -eq 'app') -or
+        $null -eq $payload.PSObject.Properties['scp'] -or $payload.scp -isnot [string] -or [string]::IsNullOrWhiteSpace($payload.scp) -or
+        $null -eq $payload.PSObject.Properties['oid'] -or $payload.oid -isnot [string] -or [string]::IsNullOrWhiteSpace($payload.oid)) {
         throw 'Microsoft Graph bootstrap requires a delegated user token with an object ID.'
     }
 }
@@ -196,6 +195,7 @@ function New-VidTemporaryAdminApplication {
         Where-Object { Get-VidEnvironmentValue -Name $_ }) {
         throw 'Recorded temporary administration object IDs must be recovered before creating a new application.'
     }
+    $null = Get-VidVerifiedSubscription -TenantId $TenantId
     $graphToken = Get-VidGraphAccessToken -TenantId $TenantId
     $temporary = [ordered]@{
         ApplicationObjectId = ''
@@ -270,6 +270,7 @@ function Remove-VidTemporaryAdminApplication {
 
     if ($null -eq $TemporaryApplication) { return }
     try {
+        $null = Get-VidVerifiedSubscription -TenantId $TenantId.Guid
         $token = Get-VidGraphAccessToken -TenantId $TenantId
         foreach ($item in @(
             @{ Id = $TemporaryApplication.PermissionGrantId; Path = '/oauth2PermissionGrants/' },

@@ -16,6 +16,9 @@ BeforeAll {
                 function Import-Module {}
                 function Import-VidAzdEnvironment {}
                 function Initialize-VidEnvironmentDefaults {}
+                function Get-VidVerifiedSubscription {
+                    [pscustomobject]@{ id = $env:AZURE_SUBSCRIPTION_ID; tenantId = $env:AZURE_TENANT_ID; name = 'test' }
+                }
                 function Normalize-VidHostname { param($Value) $Value }
                 function Set-VidEnvironmentValue {}
                 function ConvertTo-VidBoolean { param($Value) $Value -eq 'true' }
@@ -33,10 +36,7 @@ BeforeAll {
                         default { '' }
                     }
                 }
-                function az {
-                    $global:LASTEXITCODE = 0
-                    '{"id":"11111111-1111-1111-1111-111111111111","tenantId":"22222222-2222-2222-2222-222222222222","environmentName":"AzureCloud","name":"test"}'
-                }
+                function az { throw 'Unexpected CLI call' }
                 function azd {}
                 function Assert-VidGraphBootstrapPermission { $runState.GraphPreflightCalls++ }
                 function Remove-VidOrphanedAdminApplication { $runState.CleanupCalls++ }
